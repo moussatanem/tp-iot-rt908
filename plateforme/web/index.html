@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supervision IoT · Thread + Zigbee + LoRaWAN</title>
+<style>
+  :root {
+    color-scheme: light;
+    --fond: #f6f6f4;
+    --surface: #ffffff;
+    --texte: #191919;
+    --texte-2: #666666;
+    --trait: #e7e7e7;
+    --serie: #257de0;
+    --ok: #0aac23;
+    --retard: #fbb315;
+    --perdu: #dc3c3d;
+    --accent: #191919;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --fond: #111111;
+      --surface: #191919;
+      --texte: #efefef;
+      --texte-2: #9c9c9c;
+      --trait: #303030;
+      --serie: #338ced;
+      --accent: #efefef;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--fond); color: var(--texte);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+    padding: 20px 24px 8px;
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; }
+  .discret { color: var(--texte-2); }
+  main { padding: 8px 24px 32px; display: grid; gap: 16px; }
+  section { background: var(--surface); border: 1px solid var(--trait); border-radius: 8px; padding: 16px; }
+
+  /* compteurs */
+  .compteurs { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+  .compteurs > div { border-left: 2px solid var(--trait); padding-left: 12px; }
+  .compteurs .titre { color: var(--texte-2); font-size: 12px; margin-bottom: 4px; }
+  .compteurs dl { display: grid; grid-template-columns: auto auto; gap: 2px 12px; margin: 0; }
+  .compteurs dt { color: var(--texte-2); }
+  .compteurs dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+
+  /* table des nœuds */
+  .barre { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  .barre h2 { margin: 0; margin-right: auto; }
+  select, button {
+    font: inherit; color: var(--texte); background: var(--surface);
+    border: 1px solid var(--trait); border-radius: 6px; padding: 4px 10px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--texte-2); }
+  button:disabled { cursor: default; opacity: .5; }
+  .defile { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 500; color: var(--texte-2); font-size: 12px; padding: 6px 10px; border-bottom: 1px solid var(--trait); white-space: nowrap; }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--trait); white-space: nowrap; }
+  td.nombre, th.nombre { text-align: right; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: color-mix(in srgb, var(--trait) 40%, transparent); }
+  tbody tr.choisi { box-shadow: inset 2px 0 0 var(--accent); }
+  .id { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  .etat { display: inline-flex; align-items: center; gap: 6px; }
+  .etat::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+  .etat.en-ligne { --c: var(--ok); }
+  .etat.en-retard { --c: var(--retard); }
+  .etat.perdu { --c: var(--perdu); }
+  .etat.attente { --c: var(--texte-2); }
+  .interro { font-size: 12px; color: var(--texte-2); margin-left: 8px; }
+  .interro.success { color: var(--texte); }
+  .interro.timeout, .interro.error { color: var(--perdu); }
+
+  /* historique */
+  .multiples { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .graphe { position: relative; }
+  .graphe .tete { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+  .graphe .valeur { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .graphe svg { width: 100%; height: 140px; display: block; overflow: visible; }
+  .graphe text { fill: var(--texte-2); font-size: 10px; font-variant-numeric: tabular-nums; }
+  .bulle {
+    position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--trait);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; white-space: nowrap; display: none;
+    box-shadow: 0 2px 8px rgb(0 0 0 / .08);
+  }
+  .bulle strong { font-variant-numeric: tabular-nums; }
+  .vide { color: var(--texte-2); padding: 16px 0; }
+
+  /* journal des interrogations */
+  ol.journal { list-style: none; margin: 0; padding: 0; }
+  ol.journal li { padding: 6px 0; border-bottom: 1px solid var(--trait); display: flex; gap: 12px; flex-wrap: wrap; }
+  ol.journal li:last-child { border-bottom: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Supervision IoT</h1>
+  <span class="discret">Thread + Zigbee + LoRaWAN</span>
+  <span class="discret" id="connexion">connexion…</span>
+</header>
+
+<main>
+  <section>
+    <h2>Compteurs</h2>
+    <div class="compteurs" id="compteurs"></div>
+  </section>
+
+  <section>
+    <div class="barre">
+      <h2>Nœuds</h2>
+      <label class="discret">Réseau
+        <select id="filtre">
+          <option value="">Tous</option>
+          <option value="thread">Thread</option>
+          <option value="zigbee">Zigbee</option>
+          <option value="lorawan">LoRaWAN</option>
+        </select>
+      </label>
+    </div>
+    <div class="defile">
+      <table>
+        <thead><tr>
+          <th>Réseau</th><th>Identifiant</th><th>État</th>
+          <th class="nombre">Température</th><th class="nombre">Humidité</th>
+          <th class="nombre">Pression</th><th class="nombre">Batterie</th>
+          <th class="nombre">Âge</th><th>Liaison</th><th>Interrogation</th>
+        </tr></thead>
+        <tbody id="noeuds"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <div class="barre">
+      <h2 id="titre-historique">Historique</h2>
+      <button id="bascule-table" disabled>Voir le tableau</button>
+    </div>
+    <div id="historique"><p class="vide">Cliquez sur un nœud pour afficher son historique.</p></div>
+  </section>
+
+  <section>
+    <h2>Interrogations</h2>
+    <ol class="journal" id="journal"><li class="discret">Aucune interrogation pour l'instant.</li></ol>
+  </section>
+</main>
+
+<script>
+// Toutes les données viennent du réseau : elles sont insérées avec textContent, jamais innerHTML.
+const METRIQUES = [
+  ["temperature", "Température", "°C", 1],
+  ["humidity", "Humidité", "%", 1],
+  ["pressure", "Pression", "hPa", 0],
+  ["battery", "Batterie", "%", 1],
+];
+const LIBELLES_ETAT = { "en-ligne": "en ligne", "en-retard": "en retard", "perdu": "perdu", "attente": "en attente" };
+const LIBELLES_INTERRO = { sent: "envoyée", pending: "en attente", success: "réussie", timeout: "expirée", error: "erreur" };
+
+let seuils = {};
+let decalage = 0;              // horloge du serveur - horloge du navigateur
+const noeuds = new Map();      // "réseau|id" -> nœud
+const interros = new Map();    // request_id -> interrogation
+let choisi = null;             // clé du nœud affiché dans l'historique
+let historique = [];
+let vueTable = false;
+
+const cle = n => n.network + "|" + n.node_id;
+const NOMS_RESEAUX = { thread: "Thread", zigbee: "Zigbee", lorawan: "LoRaWAN" };
+const nomReseau = r => NOMS_RESEAUX[r] || r;
+const maintenant = () => Date.now() / 1000 + decalage;
+
+function el(balise, texte, classe) {
+  const e = document.createElement(balise);
+  if (texte !== undefined && texte !== null) e.textContent = texte;
+  if (classe) e.className = classe;
+  return e;
+}
+
+function etatDe(n) {
+  if (n.status === "offline") return "perdu";
+  if (!n.derniere_mesure) return "attente";
+  const age = maintenant() - n.derniere_mesure;
+  const s = seuils[n.network] || { retard: 30, perdu: 60 };
+  if (age > s.perdu) return "perdu";
+  if (age > s.retard) return "en-retard";
+  return "en-ligne";
+}
+
+function formatAge(n) {
+  if (!n.derniere_mesure) return "—";
+  const s = Math.max(0, Math.round(maintenant() - n.derniere_mesure));
+  if (s < 60) return s + " s";
+  if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+  return Math.floor(s / 3600) + " h";
+}
+
+function formatValeur(v, unite, dec) {
+  return v === undefined || v === null ? "—" : Number(v).toFixed(dec) + " " + unite;
+}
+
+function formatLiaison(lq) {
+  if (!lq) return "n/d";
+  return Object.entries(lq).map(([k, v]) => k.toUpperCase() + " " + v).join(" · ");
+}
+
+function idCourt(n) {
+  // ML-EID Thread : on garde le début et la fin, l'adresse complète est dans l'infobulle
+  return n.node_id.length > 22 ? n.node_id.slice(0, 9) + "…" + n.node_id.slice(-9) : n.node_id;
+}
+
+// ------------------------------------------------------------------ compteurs
+function afficherCompteurs(st) {
+  const zone = document.getElementById("compteurs");
+  zone.replaceChildren();
+  const bloc = (titre, lignes) => {
+    const d = el("div");
+    d.append(el("div", titre, "titre"));
+    const dl = el("dl");
+    for (const [nom, val, aide] of lignes) {
+      const dt = el("dt", nom);
+      if (aide) dt.title = aide;
+      dl.append(dt, el("dd", val));
+    }
+    d.append(dl);
+    zone.append(d);
+  };
+  const p = st.plateforme || {};
+  bloc("Plateforme (collecteur)", [["Reçus", p.recus ?? 0], ["Rejetés", p.rejetes ?? 0],
+    ["Dédoublonnés", p.doublons ?? 0,
+     "Redélivrances MQTT (QoS 1) écartées par le collecteur. Les doublons radio sont écartés avant, par chaque réseau (colonnes ci-contre)."]]);
+  const titres = { thread: "Thread (pilote)", zigbee: "Zigbee (coordinateur)", lorawan: "LoRaWAN (pont)" };
+  for (const reseau of ["thread", "zigbee", "lorawan"]) {
+    const r = (st.reseaux || {})[reseau] || {};
+    const pilote = (st.pilotes || {})[reseau] || "inconnu";
+    bloc(titres[reseau], [
+      ["Pilote", pilote === "online" ? "en ligne" : pilote === "offline" ? "hors ligne" : "inconnu"],
+      ["Reçus", r.received ?? "—"], ["Rejetés", r.rejected ?? "—"],
+      ["Dédoublonnés", r.duplicates ?? "n/d"],
+      ...(r.security_rejected !== undefined
+        ? [["dont sécurité", r.security_rejected, "Trames refusées par la couche sécurité : MIC faux, rejeu (frame counter), trame en clair"]]
+        : []),
+    ]);
+  }
+}
+
+// ------------------------------------------------------------------ table des nœuds
+// Une ligne par nœud, créée une fois puis mise à jour sur place : la reconstruire
+// à chaque événement ferait perdre les clics sur « Interroger ».
+const lignes = new Map();  // clé -> { tr, cellules }
+
+function creerLigne(k) {
+  const tr = el("tr");
+  tr.addEventListener("click", () => choisir(k));
+  const c = {};
+  c.reseau = el("td"); c.id = el("td", null, "id");
+  c.etat = el("td"); c.etatPastille = el("span"); c.etat.append(c.etatPastille);
+  c.valeurs = METRIQUES.map(() => el("td", null, "nombre"));
+  c.age = el("td", null, "nombre"); c.liaison = el("td", null, "discret");
+  c.interro = el("td");
+  c.bouton = el("button", "Interroger");
+  c.bouton.addEventListener("click", ev => { ev.stopPropagation(); interroger(noeuds.get(k)); });
+  c.interroTexte = el("span");
+  c.interro.append(c.bouton, c.interroTexte);
+  tr.append(c.reseau, c.id, c.etat, ...c.valeurs, c.age, c.liaison, c.interro);
+  const ligne = { tr, c };
+  lignes.set(k, ligne);
+  return ligne;
+}
+
+function majLigne(n) {
+  const k = cle(n);
+  const { tr, c } = lignes.get(k) || creerLigne(k);
+  tr.classList.toggle("choisi", k === choisi);
+  c.reseau.textContent = nomReseau(n.network);
+  c.id.textContent = idCourt(n); c.id.title = n.node_id;
+  const etat = etatDe(n);
+  c.etatPastille.textContent = LIBELLES_ETAT[etat];
+  c.etatPastille.className = "etat " + etat;
+  METRIQUES.forEach(([m, , unite, dec], i) => {
+    const v = n.valeurs[m];
+    c.valeurs[i].textContent = formatValeur(v && v.valeur, unite, dec);
+  });
+  c.age.textContent = formatAge(n);
+  c.liaison.textContent = formatLiaison(n.link_quality);
+  const enCours = n.interrogation && interros.get(n.interrogation);
+  c.bouton.disabled = !!(enCours && ["sent", "pending"].includes(enCours.status));
+  c.interroTexte.textContent = enCours ? (LIBELLES_INTERRO[enCours.status] || enCours.status) : "";
+  c.interroTexte.className = enCours ? "interro " + enCours.status : "";
+  return tr;
+}
+
+function afficherNoeuds() {
+  const filtre = document.getElementById("filtre").value;
+  const corps = document.getElementById("noeuds");
+  const liste = [...noeuds.values()]
+    .filter(n => !filtre || n.network === filtre)
+    .sort((a, b) => a.network.localeCompare(b.network) || a.node_id.localeCompare(b.node_id));
+  if (!liste.length) {
+    const tr = el("tr"); const td = el("td", "Aucun nœud pour l'instant.", "discret");
+    td.colSpan = 10; tr.append(td); corps.replaceChildren(tr); return;
+  }
+  const voulues = liste.map(majLigne);
+  // n'ajoute ou ne déplace que si l'ordre a changé (filtre, nouveau nœud)
+  if (voulues.length !== corps.children.length || voulues.some((tr, i) => corps.children[i] !== tr)) {
+    corps.replaceChildren(...voulues);
+  }
+}
+
+// ------------------------------------------------------------------ interrogation
+async function interroger(n) {
+  const rep = await fetch("/api/query", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ network: n.network, node_id: n.node_id }),
+  });
+  const donnees = await rep.json();
+  if (!rep.ok) { alert(donnees.erreur || "erreur"); return; }
+  majInterro(donnees);
+}
+
+function majInterro(i) {
+  interros.set(i.request_id, i);
+  const n = noeuds.get(cle(i));
+  if (n) n.interrogation = i.request_id;
+  afficherNoeuds();
+  afficherJournal();
+}
+
+function afficherJournal() {
+  const ol = document.getElementById("journal");
+  ol.replaceChildren();
+  const liste = [...interros.values()].sort((a, b) => b.debut - a.debut).slice(0, 10);
+  if (!liste.length) { ol.append(el("li", "Aucune interrogation pour l'instant.", "discret")); return; }
+  for (const i of liste) {
+    const li = el("li");
+    li.append(el("span", new Date(i.debut * 1000).toLocaleTimeString("fr-FR"), "discret"));
+    li.append(el("span", nomReseau(i.network) + " " + i.node_id, "id"));
+    li.append(el("strong", LIBELLES_INTERRO[i.status] || i.status, "interro " + i.status));
+    li.append(el("span", "délai " + i.delai + " s", "discret"));
+    if (i.metrics) {
+      const txt = METRIQUES.filter(([m]) => m in i.metrics)
+        .map(([m, nom, unite, dec]) => nom + " " + formatValeur(i.metrics[m], unite, dec)).join(" · ");
+      li.append(el("span", txt));
+    }
+    if (i.reason) li.append(el("span", i.reason, "discret"));
+    ol.append(li);
+  }
+}
+
+// ------------------------------------------------------------------ historique
+async function choisir(k) {
+  choisi = k;
+  const n = noeuds.get(k);
+  document.getElementById("titre-historique").textContent =
+    "Historique · " + nomReseau(n.network) + " " + n.node_id;
+  document.getElementById("bascule-table").disabled = false;
+  const rep = await fetch("/api/history?" + new URLSearchParams({ network: n.network, node_id: n.node_id, limit: 200 }));
+  historique = await rep.json();
+  afficherNoeuds();
+  afficherHistorique();
+}
+
+function afficherHistorique() {
+  const zone = document.getElementById("historique");
+  zone.replaceChildren();
+  if (vueTable) { zone.append(tableHistorique()); return; }
+  const grille = el("div", null, "multiples");
+  for (const [m, nom, unite, dec] of METRIQUES) {
+    const points = historique.filter(h => m in h.metrics).map(h => ({ t: h.recu_le, v: h.metrics[m] }));
+    grille.append(graphe(nom, unite, dec, points));
+  }
+  zone.append(grille);
+}
+
+function tableHistorique() {
+  const t = el("table");
+  const tete = el("tr");
+  tete.append(el("th", "Reçue à"));
+  for (const [, nom, unite] of METRIQUES) tete.append(el("th", nom + " (" + unite + ")", "nombre"));
+  const thead = el("thead"); thead.append(tete); t.append(thead);
+  const corps = el("tbody");
+  for (const h of [...historique].reverse().slice(0, 50)) {
+    const tr = el("tr");
+    tr.append(el("td", new Date(h.recu_le * 1000).toLocaleTimeString("fr-FR")));
+    for (const [m, , , dec] of METRIQUES) tr.append(el("td", m in h.metrics ? Number(h.metrics[m]).toFixed(dec) : "—", "nombre"));
+    corps.append(tr);
+  }
+  t.append(corps);
+  const d = el("div", null, "defile"); d.append(t); return d;
+}
+
+// petit graphe en ligne (une seule série, donc pas de légende), avec viseur et infobulle
+function graphe(nom, unite, dec, points) {
+  const NS = "http://www.w3.org/2000/svg";
+  const L = 320, H = 140, G = 40, D = 8, HA = 10, BA = 20;  // marges gauche, droite, haut, bas
+  const bloc = el("div", null, "graphe");
+  const tete = el("div", null, "tete");
+  tete.append(el("span", nom + " (" + unite + ")", "discret"));
+  const dernier = points.length ? points[points.length - 1].v : null;
+  tete.append(el("span", formatValeur(dernier, unite, dec), "valeur"));
+  bloc.append(tete);
+  if (points.length < 2) { bloc.append(el("p", "Pas encore assez de mesures.", "vide")); return bloc; }
+
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${L} ${H}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${nom} : ${points.length} mesures, dernière ${formatValeur(dernier, unite, dec)}`);
+  const t0 = points[0].t, t1 = points[points.length - 1].t;
+  let vmin = Math.min(...points.map(p => p.v)), vmax = Math.max(...points.map(p => p.v));
+  if (vmax - vmin < 1e-6) { vmin -= 1; vmax += 1; }
+  const marge = (vmax - vmin) * 0.1; vmin -= marge; vmax += marge;
+  const x = t => G + (t - t0) / Math.max(1, t1 - t0) * (L - G - D);
+  const y = v => HA + (1 - (v - vmin) / (vmax - vmin)) * (H - HA - BA);
+  const ajoute = (balise, attrs, texte) => {
+    const e = document.createElementNS(NS, balise);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    if (texte !== undefined) e.textContent = texte;
+    svg.append(e); return e;
+  };
+  // grille discrète : 3 lignes horizontales avec leur valeur
+  for (let i = 0; i <= 2; i++) {
+    const v = vmin + (vmax - vmin) * i / 2;
+    ajoute("line", { x1: G, x2: L - D, y1: y(v), y2: y(v), stroke: "var(--trait)", "stroke-width": 1 });
+    ajoute("text", { x: G - 6, y: y(v) + 3, "text-anchor": "end" }, v.toFixed(dec));
+  }
+  const heure = t => new Date(t * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  ajoute("text", { x: G, y: H - 4 }, heure(t0));
+  ajoute("text", { x: L - D, y: H - 4, "text-anchor": "end" }, heure(t1));
+  ajoute("path", {
+    d: points.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.v).toFixed(1)).join(" "),
+    fill: "none", stroke: "var(--serie)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round",
+  });
+  // viseur
+  const viseur = ajoute("line", { y1: HA, y2: H - BA, stroke: "var(--texte-2)", "stroke-width": 1, visibility: "hidden" });
+  const point = ajoute("circle", { r: 4, fill: "var(--serie)", stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" });
+  const bulle = el("div", null, "bulle");
+  const zone = ajoute("rect", { x: G, y: 0, width: L - G - D, height: H, fill: "transparent" });
+  zone.addEventListener("pointermove", ev => {
+    const r = svg.getBoundingClientRect();
+    const tx = t0 + ((ev.clientX - r.left) / r.width * L - G) / (L - G - D) * (t1 - t0);
+    let p = points[0];
+    for (const q of points) if (Math.abs(q.t - tx) < Math.abs(p.t - tx)) p = q;
+    for (const e of [viseur, point]) e.setAttribute("visibility", "visible");
+    viseur.setAttribute("x1", x(p.t)); viseur.setAttribute("x2", x(p.t));
+    point.setAttribute("cx", x(p.t)); point.setAttribute("cy", y(p.v));
+    bulle.replaceChildren(el("strong", formatValeur(p.v, unite, dec)), el("span", "  " + new Date(p.t * 1000).toLocaleTimeString("fr-FR"), "discret"));
+    bulle.style.display = "block";
+    const px = x(p.t) / L * r.width;
+    bulle.style.left = Math.min(px + 8, r.width - bulle.offsetWidth) + "px";
+    bulle.style.top = (y(p.v) / H * r.height + 10) + "px";
+  });
+  zone.addEventListener("pointerleave", () => {
+    for (const e of [viseur, point]) e.setAttribute("visibility", "hidden");
+    bulle.style.display = "none";
+  });
+  bloc.append(svg, bulle);
+  return bloc;
+}
+
+document.getElementById("bascule-table").addEventListener("click", ev => {
+  vueTable = !vueTable;
+  ev.target.textContent = vueTable ? "Voir les graphes" : "Voir le tableau";
+  afficherHistorique();
+});
+document.getElementById("filtre").addEventListener("change", afficherNoeuds);
+
+// ------------------------------------------------------------------ chargement + flux SSE
+async function charger() {
+  const [etat, st] = await Promise.all([fetch("/api/nodes").then(r => r.json()), fetch("/api/stats").then(r => r.json())]);
+  decalage = etat.maintenant - Date.now() / 1000;
+  seuils = etat.seuils;
+  noeuds.clear();
+  for (const n of etat.noeuds) noeuds.set(cle(n), n);
+  for (const i of etat.interrogations) interros.set(i.request_id, i);
+  afficherCompteurs(st);
+  afficherNoeuds();
+  afficherJournal();
+}
+
+function ecouter() {
+  const flux = new EventSource("/api/events");
+  const connexion = document.getElementById("connexion");
+  flux.onopen = () => { connexion.textContent = "● en direct"; charger(); };
+  flux.onerror = () => { connexion.textContent = "○ reconnexion…"; };  // EventSource se reconnecte seul
+  flux.addEventListener("noeud", ev => { const n = JSON.parse(ev.data); noeuds.set(cle(n), n); afficherNoeuds(); });
+  flux.addEventListener("stats", ev => afficherCompteurs(JSON.parse(ev.data)));
+  flux.addEventListener("interrogation", ev => majInterro(JSON.parse(ev.data)));
+  flux.addEventListener("mesure", ev => {
+    const m = JSON.parse(ev.data);
+    if (cle(m) !== choisi) return;
+    historique.push({ recu_le: m.recu_le, metrics: m.metrics });
+    if (historique.length > 200) historique.shift();
+    // pendant un survol, on attend la sortie de la souris pour ne pas effacer l'infobulle
+    if (survol) aRedessiner = true; else afficherHistorique();
+  });
+}
+
+let survol = false, aRedessiner = false;
+const zoneHistorique = document.getElementById("historique");
+zoneHistorique.addEventListener("pointerenter", () => { survol = true; });
+zoneHistorique.addEventListener("pointerleave", () => {
+  survol = false;
+  if (aRedessiner) { aRedessiner = false; afficherHistorique(); }
+});
+
+// âge et état bougent avec le temps : on rafraîchit la table chaque seconde
+setInterval(afficherNoeuds, 1000);
+ecouter();
+</script>
+</body>
+</html>

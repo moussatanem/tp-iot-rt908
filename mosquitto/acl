@@ -1,0 +1,38 @@
+# Droits par topic. Un compte par service, chacun n'écrit que ce qu'il produit.
+# Les nœuds n'ont pas de compte : seuls le coordinateur Zigbee, le pilote
+# Thread et le pont LoRaWAN parlent au broker.
+
+# pilote Thread
+user thread
+topic write tpiot/site/thread/up/#
+topic write tpiot/site/thread/stats
+topic write tpiot/site/thread/driver/status
+topic write tpiot/site/node/+/status
+topic write tpiot/site/node/+/query
+topic read tpiot/site/thread/cmd/#
+
+# coordinateur Zigbee
+user zigbee
+topic write tpiot/site/zigbee/up/#
+topic write tpiot/site/zigbee/stats
+topic write tpiot/site/zigbee/driver/status
+topic write tpiot/site/node/+/status
+topic write tpiot/site/node/+/query
+topic read tpiot/site/zigbee/cmd/#
+
+# pont LoRaWAN (ChirpStack -> plateforme)
+user lorawan
+topic write tpiot/site/lorawan/up/#
+topic write tpiot/site/lorawan/stats
+topic write tpiot/site/lorawan/driver/status
+topic write tpiot/site/node/+/status
+topic write tpiot/site/node/+/query
+topic read tpiot/site/lorawan/cmd/#
+
+# plateforme (collecteur, API d'interrogation, dashboard)
+# lit tout, n'écrit que les demandes d'interrogation
+user plateforme
+topic read tpiot/#
+topic write tpiot/site/+/cmd/#
+# healthcheck du broker
+topic write tpiot/site/internal/#

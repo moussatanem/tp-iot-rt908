@@ -1,0 +1,11 @@
+# Fins de ligne : les fichiers lus ou montes dans les conteneurs Linux
+# (script d'entrypoint, config Mosquitto, ACL, Dockerfile) doivent rester en LF,
+# meme si le depot est clone sur Windows.
+* text=auto
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.conf text eol=lf
+acl text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

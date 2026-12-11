@@ -1,0 +1,8 @@
+# Contexte de build = ./thread : on n'envoie que le pilote et le Dockerfile.
+# L'etat d'execution local ne doit jamais partir dans l'image.
+run/
+logs/
+dataset.txt
+nodes.json
+*.bak
+__pycache__/

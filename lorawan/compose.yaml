@@ -1,0 +1,291 @@
+# Réseau LoRaWAN simulé (TP RT908) : serveur ChirpStack v4 et ses dépendances.
+#
+#   docker compose up -d
+#   interface ChirpStack (debug) : http://127.0.0.1:8090
+#
+# Aucun mot de passe dans le dépôt : le service "secrets" les tire au hasard
+# au premier démarrage (volume lorawan-secrets), chaque service ne monte que
+# son propre dossier, en lecture seule.
+
+name: lorawan
+
+# paramètres communs aux passerelles simulées
+x-passerelle: &passerelle
+  build:
+    context: .
+    dockerfile: Dockerfile.passerelle
+  restart: unless-stopped
+  # tini en PID 1 : SIGTERM transmis au programme Python (arrêt immédiat)
+  init: true
+  depends_on:
+    - gateway-bridge
+  networks:
+    - lorawan-radio
+    - lorawan-lns
+
+# paramètres communs aux nœuds : seulement sur la "radio", ils ne voient que les passerelles
+x-noeud: &noeud
+  build:
+    context: .
+    dockerfile: Dockerfile.noeud
+  restart: unless-stopped
+  # tini en PID 1 : SIGTERM transmis au programme Python (arrêt immédiat)
+  init: true
+  depends_on:
+    init:
+      condition: service_completed_successfully
+    passerelle-1:
+      condition: service_started
+    passerelle-2:
+      condition: service_started
+  networks:
+    - lorawan-radio
+
+services:
+  # --- génère les secrets puis s'arrête
+  secrets:
+    # mosquitto_passwd et openssl (CA et certificat TLS du broker interne)
+    build:
+      context: .
+      dockerfile: Dockerfile.secrets
+    entrypoint: ["/bin/sh", "/generer.sh"]
+    volumes:
+      - ./secrets/generer.sh:/generer.sh:ro
+      - lorawan-secrets:/secrets
+    network_mode: none
+
+  # --- base de données de ChirpStack (passerelles, profils, objets, sessions)
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: chirpstack
+      POSTGRES_DB: chirpstack
+      POSTGRES_PASSWORD_FILE: /secrets/mot_de_passe
+    volumes:
+      - ./postgres/001-extensions.sh:/docker-entrypoint-initdb.d/001-extensions.sh:ro
+      - postgres-data:/var/lib/postgresql/data
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: postgres
+    networks:
+      - lorawan-lns
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chirpstack -d chirpstack"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # --- cache de ChirpStack (sessions en cours, dédoublonnage des trames)
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --save 300 1 --save 60 100 --appendonly no
+    volumes:
+      - redis-data:/data
+    networks:
+      - lorawan-lns
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # --- broker interne : passerelles <-> ChirpStack <-> pont vers la plateforme
+  # (nommé mosquitto-lorawan pour ne pas se confondre avec le broker de la plateforme)
+  mosquitto-lorawan:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/acl:/mosquitto/config/acl:ro
+      - mosquitto-lorawan-data:/mosquitto/data
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: mosquitto
+    networks:
+      - lorawan-lns
+
+  # --- serveur réseau LoRaWAN
+  chirpstack:
+    image: chirpstack/chirpstack:4
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto-lorawan:
+        condition: service_started
+    volumes:
+      - ./chirpstack/chirpstack.toml:/etc/chirpstack/chirpstack.toml:ro
+      - ./chirpstack/region_eu868.toml:/etc/chirpstack/region_eu868.toml:ro
+      - ./chirpstack/entrypoint.sh:/entrypoint.sh:ro
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: chirpstack
+    ports:
+      # interface web et API, depuis la machine seulement (pour le debug)
+      - "127.0.0.1:${PORT_CHIRPSTACK:-8090}:8080"
+    networks:
+      - lorawan-lns
+
+  # --- traduit le protocole UDP des passerelles (Semtech) en MQTT pour ChirpStack
+  gateway-bridge:
+    image: chirpstack/chirpstack-gateway-bridge:4
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - export INTEGRATION__MQTT__AUTH__GENERIC__PASSWORD="$$(cat /secrets/mqtt)" && exec chirpstack-gateway-bridge
+    depends_on:
+      mosquitto-lorawan:
+        condition: service_started
+    environment:
+      INTEGRATION__MQTT__AUTH__GENERIC__SERVERS: ssl://mosquitto-lorawan:8883
+      INTEGRATION__MQTT__AUTH__GENERIC__CA_CERT: /secrets/ca.crt
+      INTEGRATION__MQTT__AUTH__GENERIC__USERNAME: gateway-bridge
+      INTEGRATION__MQTT__EVENT_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/event/{{ .EventType }}"
+      INTEGRATION__MQTT__STATE_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/state/{{ .StateType }}"
+      INTEGRATION__MQTT__COMMAND_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/command/#"
+    volumes:
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: gateway-bridge
+    networks:
+      - lorawan-lns
+
+  # --- crée passerelles, profil, application et objets par l'API, puis s'arrête
+  init:
+    build:
+      context: .
+      dockerfile: Dockerfile.init
+    # relancé tant que ChirpStack n'a pas répondu (au démarrage, ou s'il redémarre)
+    restart: on-failure
+    depends_on:
+      chirpstack:
+        condition: service_started
+    environment:
+      CHIRPSTACK: chirpstack:8080
+      FICHIER_ADMIN: /secrets/admin
+      DOSSIER_CLES: /cles
+    volumes:
+      # une AppKey par nœud : /cles/<dev_eui>/appkey
+      - lorawan-cles:/cles
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: init
+    networks:
+      - lorawan-lns
+
+  # --- passerelles simulées : radio UDP côté nœuds, protocole Semtech côté gateway-bridge
+  passerelle-1:
+    <<: *passerelle
+    environment:
+      GATEWAY_ID: "0016c001f0000001"
+      BRIDGE_HOST: gateway-bridge
+      BRIDGE_PORT: "1700"
+      RADIO_PORT: "1680"
+      # proche des nœuds
+      RSSI_MOYEN: "-75"
+      SNR_MOYEN: "9"
+
+  passerelle-2:
+    <<: *passerelle
+    environment:
+      GATEWAY_ID: "0016c001f0000002"
+      BRIDGE_HOST: gateway-bridge
+      BRIDGE_PORT: "1700"
+      RADIO_PORT: "1680"
+      # plus loin : moins bonne réception
+      RSSI_MOYEN: "-105"
+      SNR_MOYEN: "2"
+
+  # --- nœuds simulés (classe A, OTAA), chacun avec sa propre AppKey
+  capteur-1:
+    <<: *noeud
+    environment:
+      DEV_EUI: "70b3d57ed0000001"
+      FICHIER_APPKEY: /cle/appkey
+      PASSERELLES: "passerelle-1:1680,passerelle-2:1680"
+      PERIODE: "20"
+      FAULT_RATE: "0.1"
+      # scénario "rejeu" : environ une trame sur 10 est réémise à l'identique
+      REJEU_RATE: "0.1"
+    volumes:
+      # le nœud ne voit que sa propre AppKey
+      - type: volume
+        source: lorawan-cles
+        target: /cle
+        read_only: true
+        volume:
+          subpath: 70b3d57ed0000001
+
+  capteur-2:
+    <<: *noeud
+    environment:
+      DEV_EUI: "70b3d57ed0000002"
+      FICHIER_APPKEY: /cle/appkey
+      PASSERELLES: "passerelle-1:1680,passerelle-2:1680"
+      PERIODE: "20"
+      FAULT_RATE: "0.1"
+    volumes:
+      # le nœud ne voit que sa propre AppKey
+      - type: volume
+        source: lorawan-cles
+        target: /cle
+        read_only: true
+        volume:
+          subpath: 70b3d57ed0000002
+
+  capteur-3:
+    <<: *noeud
+    environment:
+      DEV_EUI: "70b3d57ed0000003"
+      FICHIER_APPKEY: /cle/appkey
+      PASSERELLES: "passerelle-1:1680,passerelle-2:1680"
+      PERIODE: "20"
+      FAULT_RATE: "0.1"
+    volumes:
+      # le nœud ne voit que sa propre AppKey
+      - type: volume
+        source: lorawan-cles
+        target: /cle
+        read_only: true
+        volume:
+          subpath: 70b3d57ed0000003
+
+volumes:
+  lorawan-secrets:
+  lorawan-cles:
+  postgres-data:
+  redis-data:
+  mosquitto-lorawan-data:
+
+networks:
+  # serveur réseau : postgres, redis, broker interne, ChirpStack, gateway-bridge, passerelles
+  lorawan-lns:
+  # « radio » LoRa : nœuds et passerelles, sans accès au serveur réseau
+  lorawan-radio:

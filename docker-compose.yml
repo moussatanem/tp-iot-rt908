@@ -1,0 +1,271 @@
+# Plateforme de supervision IoT (TP RT908) : Thread + Zigbee + LoRaWAN.
+#
+#   docker compose up -d --build
+#   puis http://127.0.0.1:8080
+#
+# Chaque réseau est dans son dossier (lorawan/, zigbee/, thread/), recopié depuis
+# son dépôt de travail par synchroniser.sh : ce compose les assemble autour d'un seul broker.
+# Aucun mot de passe dans le dépôt : le broker en tire un par compte au premier
+# démarrage (volume mqtt-secrets). Chaque service ne monte que le dossier de son compte.
+# MQTT uniquement en TLS (8883) : le broker crée au premier démarrage une CA propre au
+# projet et son certificat ; chaque compte reçoit le certificat de la CA (ca.crt).
+#
+# init: true sur les services Python : tini en PID 1 transmet SIGTERM au programme,
+# docker stop / restart l'arrête tout de suite au lieu d'attendre 10 s puis de le tuer.
+
+name: tpiot
+
+# réseau LoRaWAN complet (ChirpStack, passerelles, nœuds), décrit dans lorawan/
+include:
+  - ./lorawan/compose.yaml
+
+# paramètres communs aux nœuds Zigbee
+x-noeud-zigbee: &noeud-zigbee
+  build:
+    context: ./zigbee
+    dockerfile: Dockerfile.node
+  restart: unless-stopped
+  init: true
+  networks:
+    - iot-zigbee
+  depends_on:
+    - coordinateur
+
+services:
+  # --- broker central : seul point de passage entre les réseaux et la plateforme
+  mosquitto:
+    # image officielle + openssl : l'entrypoint crée la CA et le certificat TLS du broker
+    build: ./mosquitto
+    restart: unless-stopped
+    environment:
+      # vides sans .env : l'entrypoint tire alors des mots de passe au hasard
+      MQTT_PASS_THREAD: ${MQTT_PASS_THREAD:-}
+      MQTT_PASS_ZIGBEE: ${MQTT_PASS_ZIGBEE:-}
+      MQTT_PASS_LORAWAN: ${MQTT_PASS_LORAWAN:-}
+      MQTT_PASS_PLATEFORME: ${MQTT_PASS_PLATEFORME:-}
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/acl:/mosquitto/config/acl:ro
+      - ./mosquitto/entrypoint.sh:/entrypoint.sh:ro
+      - mosquitto-data:/mosquitto/data
+      - mqtt-secrets:/secrets
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    networks:
+      - iot-backbone
+    healthcheck:
+      # vérifie qu'un compte peut se connecter en TLS et publier (certificat, authentification, ACL)
+      test:
+        - CMD-SHELL
+        - >-
+          mosquitto_pub -h localhost -p 8883 --cafile /secrets/broker/ca.crt
+          -u plateforme -P "$$(cat /secrets/plateforme/mot_de_passe)" -t tpiot/site/internal/health -n
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  # --- réseau Thread : 4 capteurs (1 Leader + 1 routeur + 2 objets terminaux)
+  #     et 1 routeur de bordure, passerelle vers la plateforme (OpenThread simulation)
+  thread:
+    build: ./thread/thread
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "8883"
+      MQTT_CA_FILE: /secrets/ca.crt
+      MQTT_USER: thread
+      MQTT_PASS_FILE: /secrets/mot_de_passe
+      MQTT_PREFIX: tpiot/site
+    volumes:
+      # dataset et flash des nœuds : les ML-EID restent stables d'un démarrage à l'autre
+      - thread-state:/app/state
+      - type: volume
+        source: mqtt-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: thread
+    networks:
+      - iot-thread
+      - iot-backbone
+    healthcheck:
+      # nodes.json n'est écrit qu'une fois le maillage formé et les démos passées
+      test: ["CMD-SHELL", "test -s /app/state/nodes.json || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 90s
+
+  # --- réseau Zigbee : coordinateur + 3 nœuds (dont un endormi par moments)
+  coordinateur:
+    build:
+      context: ./zigbee
+      dockerfile: Dockerfile.coordinateur
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    environment:
+      COORD_PORT: "5000"
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "8883"
+      MQTT_CA_FILE: /secrets/ca.crt
+      MQTT_USER: zigbee
+      MQTT_PASS_FILE: /secrets/mot_de_passe
+      MQTT_PREFIX: tpiot/site
+      DELAI_PERDU: "35"
+      DELAI_INTERRO: "60"
+      FICHIER_NOEUDS: /data/nodes.json
+      FICHIER_SECURITE: /data/securite.json
+      # install code du nœud 2 (communiqué au Trust Center hors bande, comme celui imprimé sur
+      # un vrai équipement) ; les autres nœuds utilisent la clé de lien globale ZigBeeAlliance09
+      INSTALL_CODES: "00124b0000000002:83FED3407A939723A5C639B26916D505C3B5"
+      REJOIN_TC: "1"
+    volumes:
+      - coordinateur-data:/data
+      - type: volume
+        source: mqtt-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: zigbee
+    networks:
+      - iot-zigbee
+      - iot-backbone
+
+  zigbee-node1:
+    <<: *noeud-zigbee
+    hostname: node1
+    environment:
+      COORD_HOST: coordinateur
+      COORD_PORT: "5000"
+      IEEE_ADDR: "0x00124B0000000001"
+      REPORT_PERIOD: "10"
+      FAULT_RATE: "0.1"
+      DUP_RATE: "0.05"
+      # démonstration de la sécurité : trames rejouées et trames modifiées en route
+      REPLAY_RATE: "0.05"
+      TAMPER_RATE: "0.05"
+
+  zigbee-node2:
+    <<: *noeud-zigbee
+    hostname: node2
+    environment:
+      COORD_HOST: coordinateur
+      COORD_PORT: "5000"
+      IEEE_ADDR: "0x00124B0000000002"
+      INSTALL_CODE: "83FED3407A939723A5C639B26916D505C3B5"
+      REPORT_PERIOD: "10"
+      FAULT_RATE: "0.1"
+      DUP_RATE: "0.05"
+
+  zigbee-node3:
+    <<: *noeud-zigbee
+    hostname: node3
+    environment:
+      COORD_HOST: coordinateur
+      COORD_PORT: "5000"
+      IEEE_ADDR: "0x00124B0000000003"
+      REPORT_PERIOD: "10"
+      FAULT_RATE: "0.1"
+      DUP_RATE: "0.05"
+      SLEEPY: "1"
+      AWAKE_TIME: "3"
+      SLEEP_TIME: "20"
+
+  # --- réseau LoRaWAN : pont entre le broker interne de ChirpStack et celui de la plateforme
+  pont-lorawan:
+    build:
+      context: ./lorawan
+      dockerfile: Dockerfile.pont
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      mosquitto-lorawan:
+        condition: service_started
+    environment:
+      LNS_HOST: mosquitto-lorawan
+      LNS_PORT: "8883"
+      LNS_USER: pont
+      LNS_PASS_FILE: /secrets-lns/mqtt
+      LNS_CA_FILE: /secrets-lns/ca.crt
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "8883"
+      MQTT_USER: lorawan
+      MQTT_PASS_FILE: /secrets/mot_de_passe
+      MQTT_CA_FILE: /secrets/ca.crt
+      MQTT_PREFIX: tpiot/site
+      DELAI_INTERRO: "60"
+      DELAI_PERDU: "90"
+      # interrogations en cours et applications des nœuds : reprises au redémarrage
+      FICHIER_ETAT: /data/pont.json
+    volumes:
+      - pont-lorawan-data:/data
+      - type: volume
+        source: mqtt-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: lorawan
+      - type: volume
+        source: lorawan-secrets
+        target: /secrets-lns
+        read_only: true
+        volume:
+          subpath: pont
+    networks:
+      - lorawan-lns
+      - iot-backbone
+
+  # --- plateforme : collecteur (SQLite), API d'interrogation, dashboard (SSE)
+  plateforme:
+    build: ./plateforme
+    restart: unless-stopped
+    init: true
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "8883"
+      MQTT_CA_FILE: /secrets/ca.crt
+      MQTT_USER: plateforme
+      MQTT_PASS_FILE: /secrets/mot_de_passe
+      MQTT_PREFIX: tpiot/site
+      FICHIER_BASE: /data/mesures.db
+    volumes:
+      - plateforme-data:/data
+      - type: volume
+        source: mqtt-secrets
+        target: /secrets
+        read_only: true
+        volume:
+          subpath: plateforme
+    ports:
+      # dashboard accessible depuis la machine seulement
+      - "127.0.0.1:${PORT_DASHBOARD:-8080}:8080"
+    networks:
+      - iot-backbone
+
+volumes:
+  mosquitto-data:
+  mqtt-secrets:
+  thread-state:
+  coordinateur-data:
+  pont-lorawan-data:
+  plateforme-data:
+
+networks:
+  # maillage Thread (interne au conteneur thread)
+  iot-thread:
+  # « radio » Zigbee : nœuds et coordinateur, sans accès au broker
+  iot-zigbee:
+  # plateforme : broker, pilote Thread, coordinateur Zigbee, pont LoRaWAN, plateforme
+  iot-backbone:

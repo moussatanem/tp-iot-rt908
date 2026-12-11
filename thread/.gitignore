@@ -1,0 +1,38 @@
+# --- Secrets (exigence du sujet : aucun secret dans le depot) -------------
+.env
+.env.*
+!.env.example
+
+# --- Clone OpenThread vendorise (~228 Mo, avec son propre .git) -----------
+# Inutile dans le depot : l'image le recupere depuis GitHub au build
+# (commit epingle dans thread/Dockerfile).
+openthread/
+
+# --- Etat genere par le pilote Thread -------------------------------------
+thread/run/
+thread/logs/
+thread/dataset.txt
+thread/nodes.json
+
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# --- Logs et fichiers temporaires -----------------------------------------
+*.log
+*.bak
+*.tmp
+
+# --- OS / editeurs --------------------------------------------------------
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- Documents fournis par l'enseignant (non redistribues) ----------------
+cours.pdf
+TP_IOT_*.pdf
