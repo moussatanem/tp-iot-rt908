@@ -1,7 +1,8 @@
 """Scenarios de demonstration executes une fois le maillage forme.
 
-Le client CoAP est toujours le routeur de bordure (noeud 5), la passerelle :
-ses requetes traversent le maillage jusqu'aux capteurs.
+Le client CoAP est l'hote Linux du routeur de bordure (noeud 5) : ses requetes
+sortent par wpan0 et le routeur de bordure les route dans le maillage jusqu'a
+l'adresse OMR des capteurs.
 
 * `demo_reject` : le noeud 3 envoie une mesure hors plage par le maillage ; le
   routeur de bordure la recoit, la rejette, la journalise et la compte.
@@ -14,7 +15,8 @@ ses requetes traversent le maillage jusqu'aux capteurs.
 import json
 import time
 
-from .coap import EN_PAUSE, coap_get, coap_setup_node, post_measure
+from . import hote
+from .coap import EN_PAUSE, coap_get, coap_setup_node, lire_reponse, post_measure
 from .config import (
     BR_ID,
     DEAD_GET_TIMEOUT_S,
@@ -26,7 +28,7 @@ from .config import (
     log,
 )
 from .mqtt_publisher import MqttPublisher
-from .network import boot_node
+from .network import boot_node, wait_omr
 from .node import Node
 from .sensor import STATS, make_invalid
 
@@ -42,7 +44,7 @@ def demo_reject(nodes: dict[int, Node], result_nodes: dict[int, dict],
     log("DEMO rejet : le noeud 3 envoie une mesure hors plage au routeur de bordure")
     bad = make_invalid(models[3].next_measure())
     avant = STATS["rejected"]
-    post_measure(nodes[3], result_nodes[BR_ID]["ml_eid"], {**bad, "seq": 0})
+    post_measure(nodes[3], result_nodes[BR_ID]["omr"], {**bad, "seq": 0})
     fin = time.monotonic() + 15
     while STATS["rejected"] == avant and time.monotonic() < fin:
         time.sleep(0.2)
@@ -56,10 +58,11 @@ def demo_coap(nodes: dict[int, Node], state: dict,
               publisher: "MqttPublisher | None" = None) -> dict[int, dict]:
     result_nodes = {n["node_id"]: n for n in state["nodes"]}
 
-    log("DEMO 1/2 : GET vers chaque capteur (1, 2, 3, 4) depuis le routeur de bordure")
+    log("DEMO 1/2 : GET vers chaque capteur (1, 2, 3, 4) depuis l'hote du routeur de bordure")
     for nid in (1, 2, 3, 4):
-        ok, info = coap_get(nodes, BR_ID, result_nodes[nid])
-        log(f"  routeur de bordure -> noeud {nid}: {'PASS' if ok else 'FAIL'} - {info}")
+        ok, info = coap_get(result_nodes[nid]["omr"])
+        log(f"  hote -> noeud {nid} ({result_nodes[nid]['omr']}): "
+            f"{'PASS' if ok else 'FAIL'} - {info}")
         if not ok:
             raise RuntimeError(f"GET BR->n{nid}: {info}")
     log("  les 4 capteurs repondent a travers le maillage")
@@ -71,23 +74,17 @@ def demo_coap(nodes: dict[int, Node], state: dict,
         publisher.publish_status(result_nodes[4]["ml_eid"], False)
     time.sleep(3)
     t0 = time.time()
-    out, st = nodes[BR_ID].cmd(f"coap get {result_nodes[4]['ml_eid']} sensor con",
-                               timeout_s=6)
-    if st != "Done":
-        raise RuntimeError(f"envoi GET vers noeud mort: {st}")
     log("  GET emis vers le noeud 4 arrete, attente de l'expiration CoAP...")
-    kind, line = nodes[BR_ID].wait_coap_event(("rerror",), t0, DEAD_GET_TIMEOUT_S)
+    kind, info = hote.HOTE.get(result_nodes[4]["omr"], DEAD_GET_TIMEOUT_S)
     elapsed = time.time() - t0
     if kind == "timeout":
-        # pas de ligne d'erreur CoAP de la CLI dans le delai du service :
-        # l'expiration est declaree par le SERVICE (30 s dans l'architecture,
-        # DEAD_GET_TIMEOUT_S ici en demo), pas par la pile. Observation
-        # prolongee du log en parallele pour determiner si la CLI finit par
-        # imprimer l'erreur (comportement documente dans thread-coap.md).
-        log(f"  expiration au niveau service: {elapsed:.1f}s sans reponse "
-            f"ni ligne d'erreur CLI (silence observé)")
+        # aucune reponse : l'expiration est declaree par le SERVICE
+        log(f"  expiration au niveau service: {elapsed:.1f}s sans reponse")
+    elif kind == "error":
+        # fin des retransmissions CoAP, ou ICMPv6 du maillage (adresse injoignable)
+        log(f"  echec confirme a {elapsed:.1f}s : {info}")
     else:
-        log(f"  expiration confirmee a {elapsed:.1f}s : {line.strip()}")
+        raise RuntimeError("le noeud 4 arrete a repondu")
 
     log("  reprise: recreation du noeud 4 (meme dataset, meme flash)")
     nodes[4] = boot_node(NODE_DEFS[3], state["dataset_hex"])
@@ -104,9 +101,11 @@ def demo_coap(nodes: dict[int, Node], state: dict,
     # Le noeud recree repart au pollperiod par defaut (236 s) : sans cette
     # ligne il serait injoignable et le GET ci-dessous echouerait.
     configure_sed(nodes)
+    # adresse OMR relue : SLAAC la redonne a partir des donnees reseau
+    result_nodes[4]["omr"] = wait_omr(nodes, [4])[4]
     if publisher is not None:
         publisher.publish_status(result_nodes[4]["ml_eid"], True)
-    ok, info = coap_get(nodes, BR_ID, result_nodes[4])
+    ok, info = coap_get(result_nodes[4]["omr"])
     log(f"  noeud 4 rattache (state={state4}), GET: "
         f"{'PASS' if ok else 'FAIL'} - {info}")
     if not ok:
@@ -164,7 +163,7 @@ def demo_sed(nodes: dict[int, Node], result_nodes: dict[int, dict],
     ici on ne fait que la creuser (sommeil profond) puis la retablir.
     """
     n4 = nodes[SED_NODE_ID]
-    eid4 = result_nodes[SED_NODE_ID]["ml_eid"]
+    omr4 = result_nodes[SED_NODE_ID]["omr"]
 
     # etat de reference : les autres noeuds ne doivent pas bouger
     autres = [d["id"] for d in NODE_DEFS if d["id"] != SED_NODE_ID]
@@ -191,28 +190,29 @@ def demo_sed(nodes: dict[int, Node], result_nodes: dict[int, dict],
         _, st = n4.cmd(f"pollperiod {SED_SLEEP_POLLPERIOD_MS}")
         if st != "Done":
             raise RuntimeError(f"noeud 4: sommeil profond -> {st}")
+        # Juste apres son dernier POST, le SED interroge encore vite son parent
+        # pour recevoir l'ACK CoAP : on laisse passer ces polls rapides, sinon
+        # le GET serait delivre tout de suite et le sommeil ne se verrait pas.
+        time.sleep(SED_POLLPERIOD_MS / 1000 + 2)
 
         log(f"  GET vers le noeud 4 endormi")
         t0 = time.time()
-        out, st = nodes[BR_ID].cmd(f"coap get {eid4} sensor con", timeout_s=6)
-        if st != "Done":
-            raise RuntimeError(f"envoi GET vers noeud endormi: {st}")
+        # GET lance sans l'attendre : aiocoap continue de retransmettre, une
+        # reponse tardive (au reveil) arrive donc encore sur la meme transaction
+        futur = hote.HOTE.get_futur(omr4)
         log(f"  requete emise, en attente de la reponse "
             f"(delai de garde {SED_GET_TIMEOUT_S:.0f}s)...")
-        kind, line = nodes[BR_ID].wait_coap_event(("response", "rerror"), t0,
-                                                  SED_GET_TIMEOUT_S)
+        fin = time.monotonic() + SED_GET_TIMEOUT_S
+        while not futur.done() and time.monotonic() < fin:
+            time.sleep(0.2)
         elapsed = time.time() - t0
-        if kind == "timeout":
+        if not futur.done():
             log(f"  expiration declaree par le service a {elapsed:.1f}s : aucune "
-                f"reponse, aucune erreur CLI (le parent garde la trame en "
-                f"attente du poll)")
-        elif kind == "rerror":
-            log(f"  expiration CoAP du client a {elapsed:.1f}s, avant le delai de "
-                f"garde : aucun ACK, la requete attend chez le parent du noeud "
-                f"endormi ({line.strip()})")
+                f"reponse (le parent garde la trame en attente du poll)")
         else:
-            log(f"  reponse recue a {elapsed:.1f}s (le noeud a pole plus tot que "
-                f"prevu) : {line.strip()}")
+            kind, info = futur.result()
+            log(f"  resultat a {elapsed:.1f}s, avant le delai de garde : {kind} "
+                f"{lire_reponse(kind, info)[1]}")
 
         # reveil : le noeud releve son parent a sa cadence normale
         log(f"  reveil: pollperiod {SED_POLLPERIOD_MS}ms "
@@ -222,15 +222,19 @@ def demo_sed(nodes: dict[int, Node], result_nodes: dict[int, dict],
         if st != "Done":
             raise RuntimeError(f"noeud 4: reveil pollperiod -> {st}")
         EN_PAUSE.discard(SED_NODE_ID)
-        kind, line = nodes[BR_ID].wait_coap_event(("response", "rerror"), t0, 15)
-        if kind == "response":
-            log(f"  trame bufferisee delivree au poll suivant : {line.strip()}")
-        elif kind == "rerror":
-            log(f"  la transaction CoAP du client avait expire : {line.strip()}")
-        else:
-            log("  aucune reponse tardive (transaction client deja close)")
+        if not futur.done():
+            fin = time.monotonic() + 15
+            while not futur.done() and time.monotonic() < fin:
+                time.sleep(0.2)
+            if futur.done():
+                ok, info = lire_reponse(*futur.result())
+                log(f"  trame bufferisee delivree au poll suivant, reponse a "
+                    f"{time.time() - t0:.1f}s : {'PASS' if ok else 'FAIL'} - {info}")
+            else:
+                futur.cancel()
+                log("  aucune reponse tardive (transaction CoAP abandonnee)")
 
-        ok, info = coap_get(nodes, BR_ID, result_nodes[SED_NODE_ID])
+        ok, info = coap_get(omr4)
         log(f"  GET apres reveil: {'PASS' if ok else 'FAIL'} - {info}")
         if not ok:
             raise RuntimeError(f"GET apres reveil vers n4: {info}")

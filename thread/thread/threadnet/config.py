@@ -29,17 +29,26 @@ QUERIES_JSON = os.path.join(STATE_DIR, "interrogations.json")
 # Noeuds 1 a 4 : les capteurs (2 FTD routeurs, dont le Leader en general, et
 # 2 objets terminaux). expected_state "leader"/"router" = FTD routeur : le
 # Leader est elu par Thread, network.topology_ok accepte n'importe quel FTD.
-# Noeud 5 : le routeur de bordure (Border Router), passerelle entre le maillage et la
-# plateforme. Le pilote est son hote, comme l'hote Linux d'un OTBR. Les capteurs lui
-# envoient leurs mesures par CoAP a travers le maillage ; il ne mesure rien lui-meme.
+# Noeud 5 : le routeur de bordure (Border Router). C'est ot-cli en version POSIX,
+# comme sur un OTBR : il pilote un RCP (ot-rcp, radio simulee) et cree l'interface
+# wpan0 dans le Linux du conteneur. Il annonce un prefixe OMR et route les paquets
+# IPv6 entre le maillage et Linux, ou tourne le CoAP de la plateforme (hote.py).
 NODE_DEFS = [
     {"id": 1, "bin": "ot-cli-ftd", "expected_state": "leader"},
     {"id": 2, "bin": "ot-cli-ftd", "expected_state": "router"},
     {"id": 3, "bin": "ot-cli-mtd", "expected_state": "child"},
     {"id": 4, "bin": "ot-cli-mtd", "expected_state": "child"},
-    {"id": 5, "bin": "ot-cli-ftd", "expected_state": "router", "border_router": True},
+    {"id": 5, "bin": "ot-cli", "rcp": "ot-rcp", "expected_state": "router",
+     "border_router": True},
 ]
 BR_ID = 5
+# interface Thread creee par le routeur de bordure dans le Linux du conteneur
+BR_INTERFACE = os.environ.get("THREAD_BR_INTERFACE", "wpan0")
+# Prefixe OMR (Off-Mesh Routable) annonce par le routeur de bordure dans les donnees
+# reseau, drapeaux "paros" : preferred, SLAAC (chaque noeud s'y donne une adresse),
+# route par defaut via le BR, on-mesh, stable (diffuse aussi aux objets endormis).
+OMR_PREFIX = os.environ.get("THREAD_OMR_PREFIX", "fd11:22::/64")
+COAP_PORT = 5683
 SENSOR_DEFS = [d for d in NODE_DEFS if not d.get("border_router")]
 SENSOR_IDS = [d["id"] for d in SENSOR_DEFS]
 # ressource CoAP du routeur de bordure qui recoit les mesures (POST)
@@ -53,8 +62,11 @@ SENSOR_PERIOD_S = 4.0      # periode de mesure et d'envoi de chaque capteur
 # qualite de liaison d'un capteur (lue chez son parent ou son voisin) : relue au plus
 # toutes les N secondes, pour ne pas saturer les CLI
 LINK_QUALITY_REFRESH_S = 20.0
-GET_RESPONSE_TIMEOUT_S = 8.0
-DEAD_GET_TIMEOUT_S = 45.0  # expiration CoAP attendue ~26-30 s
+# Un GET CoAP confirmable est retransmis par aiocoap avec les parametres de la
+# RFC 7252 (ACK_TIMEOUT 2 s, x1,5 au plus, doublement, MAX_RETRANSMIT 4) :
+# l'echange expire entre 62 et 93 s (MAX_TRANSMIT_WAIT) sans ACK.
+GET_RESPONSE_TIMEOUT_S = 95.0
+DEAD_GET_TIMEOUT_S = 100.0  # GET vers un noeud arrete : expiration CoAP attendue
 
 # Scenario "noeud endormi" (SED). Le noeud 4 coupe sa radio (rx-on-when-idle
 # false) et ne releve son parent que toutes les SED_POLLPERIOD_MS. Le parent

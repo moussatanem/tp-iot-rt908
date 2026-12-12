@@ -3,12 +3,15 @@
 # Image du reseau Thread simule (TP IoT RT908).
 #
 # Etage 1 (build) : compile OpenThread en mode "simulation" — la radio est
-#   remplacee par des paquets UDP, ce qui permet a 4 processus de former un
+#   remplacee par des paquets UDP, ce qui permet aux processus de former un
 #   vrai maillage IPv6/6LoWPAN sans materiel ni simulateur central.
+#   Le routeur de bordure est compile comme sur un vrai OTBR : ot-cli POSIX
+#   (pile Thread sur Linux, interface wpan0) + ot-rcp, le firmware radio, ici
+#   en version simulee branchee sur la meme radio virtuelle.
 #   Le patch kMaxBufferSize est indispensable : la CLI limite le contenu d'une
 #   ressource CoAP a 15 octets, le JSON du capteur en fait ~69.
 #
-# Etage 2 (runtime) : image minimale (python + paho-mqtt + les 2 binaires).
+# Etage 2 (runtime) : image minimale (python + paho-mqtt + aiocoap + les binaires).
 #   Les sources et la chaine de compilation ne sont pas embarquees.
 
 ARG OT_REPO=https://github.com/openthread/openthread.git
@@ -42,18 +45,20 @@ RUN sed -i \
     && grep -q "kMaxBufferSize = 256" /src/openthread/src/cli/cli_coap.hpp
 
 WORKDIR /src/openthread
-# Seuls les deux executables utiles : ot-cli-ftd (Leader/routeur) et
-# ot-cli-mtd (enfant). Compiler tout OpenThread prendrait beaucoup plus long.
-RUN OT_CMAKE_NINJA_TARGET="ot-cli-ftd ot-cli-mtd" ./script/cmake-build simulation
+# Seuls les executables utiles : ot-cli-ftd (Leader/routeur), ot-cli-mtd
+# (enfant), ot-rcp (radio du routeur de bordure) et ot-cli POSIX (routeur de
+# bordure). Compiler tout OpenThread prendrait beaucoup plus long.
+RUN OT_CMAKE_NINJA_TARGET="ot-cli-ftd ot-cli-mtd ot-rcp" ./script/cmake-build simulation
+RUN OT_CMAKE_NINJA_TARGET="ot-cli" ./script/cmake-build posix -DOT_PLATFORM_NETIF=ON
 
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-venv \
+        python3 python3-venv iproute2 iputils-ping \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir paho-mqtt==2.2.0
+    && /opt/venv/bin/pip install --no-cache-dir paho-mqtt==2.2.0 aiocoap==0.4.17
 
 COPY --from=build \
      /src/openthread/build/simulation/examples/apps/cli/ot-cli-ftd \
@@ -61,6 +66,12 @@ COPY --from=build \
 COPY --from=build \
      /src/openthread/build/simulation/examples/apps/cli/ot-cli-mtd \
      /opt/ot/bin/ot-cli-mtd
+COPY --from=build \
+     /src/openthread/build/simulation/examples/apps/ncp/ot-rcp \
+     /opt/ot/bin/ot-rcp
+COPY --from=build \
+     /src/openthread/build/posix/src/posix/ot-cli \
+     /opt/ot/bin/ot-cli
 
 # Le pilote est un paquet : le point d'entree reste /app/thread_driver.py.
 COPY thread_driver.py /app/thread_driver.py

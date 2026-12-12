@@ -20,13 +20,8 @@ class Node:
     PROMPT_BYTES = b"> "
     # evenements CoAP gardes en memoire par noeud (les plus recents)
     MAX_EVENTS = 2000
-    # rappel par identifiant de noeud pour chaque requete CoAP recue par son
-    # serveur : fn(node_id, ligne). Pose une fois, il vaut aussi pour un noeud
-    # recree par la supervision. Appele dans le thread lecteur : il ne doit pas
-    # bloquer, ni envoyer de commande au meme noeud.
-    ON_REQUEST: dict = {}
 
-    def __init__(self, node_id: int, binary: str):
+    def __init__(self, node_id: int, binary: str, rcp: str | None = None):
         self.id = node_id
         self.binary = binary
         self.running = False
@@ -39,8 +34,20 @@ class Node:
         os.makedirs(cwd, exist_ok=True)
         self.log_path = os.path.join(LOG_DIR, f"node{node_id}.log")
         self.log_file = open(self.log_path, "a")
+        if rcp is None:
+            # noeud simule complet : le numero du noeud fixe sa place sur la radio virtuelle
+            argv = [os.path.join(BIN_DIR, binary), str(node_id)]
+        else:
+            # routeur de bordure : ot-cli POSIX (pile Thread sur Linux, interface
+            # wpan0) qui pilote par Spinel un RCP simule, branche sur la meme radio
+            # virtuelle que les autres noeuds sous le numero node_id
+            from .config import BR_INTERFACE
+            argv = [os.path.join(BIN_DIR, binary), "-I", BR_INTERFACE,
+                    "--data-path", cwd,
+                    f"spinel+hdlc+forkpty://{os.path.join(BIN_DIR, rcp)}"
+                    f"?forkpty-arg={node_id}"]
         self.proc = subprocess.Popen(
-            [os.path.join(BIN_DIR, binary), str(node_id)],
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -96,11 +103,7 @@ class Node:
                 # de cette commande (ex. "mode" -> "coap response sent").
                 self._event("sent", line)
             elif line.startswith("coap request from"):
-                rappel = Node.ON_REQUEST.get(self.id)
-                if rappel is not None:
-                    rappel(self.id, line)
-                else:
-                    self._event("request", line)
+                self._event("request", line)
             elif line.startswith("coap response from"):
                 self._event("response", line)
             elif "coap receive response error" in line:

@@ -15,15 +15,28 @@ Thread), sans matériel : tout tourne dans Docker.
 - **Réseau Thread réel** : pile OpenThread compilée en mode `simulation`
   (radio virtuelle UDP), avec **4 capteurs** (1 Leader + 1 routeur + 2 objets
   terminaux, dont un objet terminal endormi / SED) et **1 routeur de bordure**
-  (nœud 5), la passerelle vers MQTT.
+  (nœud 5).
+- **Un vrai routeur de bordure** : le nœud 5 est `ot-cli` en version POSIX, qui
+  pilote un RCP simulé (`ot-rcp`), comme un OTBR. Il crée l'interface `wpan0`
+  dans le Linux du conteneur, annonce le **préfixe OMR** `fd11:22::/64` (chaque
+  nœud s'y donne une adresse par SLAAC) et **route les paquets IPv6** entre le
+  maillage et Linux. Le noyau route ensuite vers le réseau `iot-thread` (IPv6).
 - **Les mesures traversent le maillage** : toutes les 4 s, chaque capteur envoie
-  un `POST` CoAP confirmable vers `/measure` du routeur de bordure. Le pilote,
-  hôte du routeur de bordure, ne publie que ce que celui-ci a reçu : validation,
-  dédoublonnage par numéro de séquence, qualité de liaison (RSSI moyen, LQ 0-3,
-  lus chez le parent ou le voisin du capteur).
+  un `POST` CoAP confirmable vers `/measure`, à l'adresse OMR du routeur de
+  bordure. Le serveur CoAP est un programme Linux (aiocoap) sur l'hôte du
+  routeur de bordure : il ne publie que ce qu'il a reçu, après validation,
+  dédoublonnage par numéro de séquence et ajout de la qualité de liaison (RSSI
+  moyen, LQ 0-3, lus chez le parent ou le voisin du capteur).
 - Chaque capteur expose aussi la ressource **CoAP `/sensor` sur IPv6**, interrogée
-  à la demande par `GET` confirmable depuis le routeur de bordure, sur son
-  **ML-EID** (adresse stable).
+  à la demande par `GET` confirmable depuis l'hôte du routeur de bordure, à son
+  **adresse OMR**. Les mesures sont publiées sous l'**ML-EID**, l'identifiant stable.
+- Preuve du routage, depuis un autre conteneur du réseau `iot-thread` :
+
+  ```sh
+  BR=$(docker inspect tpiot-thread-1 --format '{{(index .NetworkSettings.Networks "tpiot_iot-thread").GlobalIPv6Address}}')
+  docker run --rm --network tpiot_iot-thread --cap-add NET_ADMIN tpiot-thread \
+    sh -c "ip -6 route add fd11:22::/64 via $BR && ping -6 -c3 <adresse OMR d'un capteur>"
+  ```
 - Interrogations à la demande comme une vraie passerelle : session MQTT 5
   persistante, durée de vie des demandes, PUBACK après enregistrement, reprise
   après un redémarrage (`interrogations.json` dans le volume).

@@ -327,7 +327,12 @@ async function interroger(n) {
   majInterro(donnees);
 }
 
+// la réponse du POST (sent) peut arriver après l'événement SSE suivant : l'état ne recule jamais
+const ORDRE_INTERRO = { sent: 0, pending: 1, success: 2, timeout: 2, error: 2 };
+
 function majInterro(i) {
+  const avant = interros.get(i.request_id);
+  if (avant && ORDRE_INTERRO[i.status] < ORDRE_INTERRO[avant.status]) return;
   interros.set(i.request_id, i);
   const n = noeuds.get(cle(i));
   if (n) n.interrogation = i.request_id;

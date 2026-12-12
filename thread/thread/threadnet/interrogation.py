@@ -1,9 +1,10 @@
 """Interrogation a la demande d'un noeud Thread (API commune de la plateforme).
 
 La plateforme publie {"request_id": "..."} sur tpiot/site/thread/cmd/<ml_eid>,
-avec une duree de vie MQTT egale au delai d'interrogation. Le routeur de
-bordure envoie un GET CoAP confirmable vers le ML-EID du capteur (adresse
-stable), a travers le maillage, et le pilote publie l'etat sur
+avec une duree de vie MQTT egale au delai d'interrogation. L'hote du routeur
+de bordure envoie un GET CoAP confirmable (aiocoap) vers l'adresse OMR du
+capteur ; le routeur de bordure le route de wpan0 dans le maillage. Le pilote
+publie l'etat sur
 tpiot/site/node/<ml_eid>/query :
 
     sent     GET emis
@@ -29,24 +30,27 @@ import os
 import threading
 import time
 
-from .coap import coap_get
+from . import hote
+from .coap import lire_reponse
 from .config import (
     BR_ID,
-    GET_RESPONSE_TIMEOUT_S,
     QUERIES_JSON,
     QUERY_TIMEOUT_S,
     log,
 )
 
 METRIQUES = ("temperature", "humidity", "pressure", "battery")
+# sans reponse apres ce delai (premier ACK_TIMEOUT CoAP, au plus 3 s), etat "pending"
+ATTENTE_PENDING_S = 3.0
 # demandes terminees gardees en memoire pour reconnaitre une redelivrance
 GARDE_TERMINEES_S = 2 * 3600
 
 
 class Interrogateur:
-    def __init__(self, nodes, ml_eids, publisher):
+    def __init__(self, nodes, ml_eids, omrs, publisher):
         self.nodes = nodes          # meme dict que le pilote (noeuds recrees inclus)
         self.ml_eids = ml_eids      # {id du capteur: ML-EID}
+        self.omrs = omrs            # {id du noeud: adresse OMR}
         self.publisher = publisher
         # leve quand le maillage est forme et les demos terminees
         self.pret = threading.Event()
@@ -150,25 +154,40 @@ class Interrogateur:
             pub.publish_query(ml_eid, request_id, "error", reason="noeud inconnu")
             return
 
-        # le client CoAP est toujours le routeur de bordure : la requete part de
-        # la passerelle et traverse le maillage jusqu'au capteur
+        # le client CoAP est sur l'hote du routeur de bordure : sans lui, aucune
+        # route vers le maillage
         br = self.nodes.get(BR_ID)
         if br is None or not br.is_alive():
             pub.publish_query(ml_eid, request_id, "error",
                               reason="routeur de bordure indisponible")
             return
-        log(f"interrogation {request_id}: GET CoAP routeur de bordure -> noeud {cible}")
+        adresse = self.omrs.get(cible)
+        if not adresse:
+            pub.publish_query(ml_eid, request_id, "error",
+                              reason="adresse OMR du noeud inconnue")
+            return
+        log(f"interrogation {request_id}: GET CoAP hote du routeur de bordure -> "
+            f"noeud {cible} ({adresse})")
         pub.publish_query(ml_eid, request_id, "sent")
 
+        # Un seul GET a la fois : aiocoap le retransmet lui-meme (RFC 7252).
+        # Sans reponse apres le premier delai d'ACK, l'interrogation passe en
+        # attente (objet endormi : le parent garde la trame jusqu'au poll).
+        # Si l'echange expire avant l'echeance, on en relance un.
         debut = time.time()
-        premier_essai = True
+        en_attente = False
         while time.time() < echeance:
-            attente = min(GET_RESPONSE_TIMEOUT_S, max(1.0, echeance - time.time()))
-            try:
-                ok, info = coap_get(self.nodes, BR_ID, {"ml_eid": ml_eid},
-                                    timeout_s=attente, attempts=1)
-            except RuntimeError as exc:
-                ok, info = False, str(exc)
+            futur = hote.HOTE.get_futur(self.omrs.get(cible, adresse))
+            while not futur.done() and time.time() < echeance:
+                if not en_attente and time.time() - debut > ATTENTE_PENDING_S:
+                    en_attente = True
+                    log(f"interrogation {request_id} en attente (pas encore de reponse)")
+                    pub.publish_query(ml_eid, request_id, "pending")
+                time.sleep(0.2)
+            if not futur.done():
+                futur.cancel()
+                break
+            ok, info = lire_reponse(*futur.result())
             if ok:
                 mesure = json.loads(info)
                 log(f"interrogation {request_id} reussie en {time.time() - debut:.1f}s")
@@ -179,9 +198,9 @@ class Interrogateur:
                 # le noeud a repondu, mais avec une mesure hors plage
                 pub.publish_query(ml_eid, request_id, "error", reason=info)
                 return
-            if premier_essai:
-                premier_essai = False
-                log(f"interrogation {request_id} en attente: {info}")
+            log(f"interrogation {request_id}: {info}")
+            if not en_attente:
+                en_attente = True
                 pub.publish_query(ml_eid, request_id, "pending")
             time.sleep(1.0)
 

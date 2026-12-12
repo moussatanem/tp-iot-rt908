@@ -70,6 +70,15 @@ services:
     build: ./thread/thread
     restart: unless-stopped
     init: true
+    # routeur de bordure : ot-cli POSIX crée l'interface wpan0 (TUN) et ses routes,
+    # le noyau route l'IPv6 entre le maillage (wpan0) et le réseau iot-thread
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
     depends_on:
       mosquitto:
         condition: service_healthy
@@ -265,6 +274,11 @@ volumes:
 networks:
   # maillage Thread (interne au conteneur thread)
   iot-thread:
+    # IPv6 : le routeur de bordure Thread route le préfixe OMR du maillage vers ce réseau
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:908:7::/64
   # « radio » Zigbee : nœuds et coordinateur, sans accès au broker
   iot-zigbee:
   # plateforme : broker, pilote Thread, coordinateur Zigbee, pont LoRaWAN, plateforme

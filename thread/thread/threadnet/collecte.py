@@ -1,26 +1,28 @@
-"""Collecte au routeur de bordure : les mesures arrivent par le maillage Thread.
+"""Collecte a l'hote du routeur de bordure : les mesures arrivent en IPv6.
 
 Chaque capteur envoie sa mesure par un POST CoAP confirmable vers la ressource
-/measure du routeur de bordure (noeud 5), a son ML-EID. La trame traverse le
-maillage (6LoWPAN, routage mesh, transmission indirecte pour l'objet endormi) ;
-la CLI du routeur de bordure imprime alors :
+/measure, a l'adresse OMR du routeur de bordure (noeud 5). La trame traverse le
+maillage (6LoWPAN, routage mesh, transmission indirecte pour l'objet endormi),
+le routeur de bordure la passe a Linux par wpan0, et le serveur aiocoap de
+l'hote (hote.py) la recoit sur [::]:5683.
 
-    coap request from <ML-EID source> POST with payload: <hex>
-
-Le pilote, hote du routeur de bordure, ne publie QUE ce qu'il a recu ainsi.
-L'identite du capteur vient de l'adresse source IPv6 (son ML-EID), pas du
-contenu. La mesure est ensuite :
+Le pilote ne publie QUE ce qu'il a recu ainsi. L'identite du capteur vient de
+l'adresse IPv6 source (son adresse OMR), pas du contenu ; elle est ensuite
+publiee sous son ML-EID, l'identifiant stable du modele commun. La mesure est
+ensuite :
 
 * validee (plages du sujet) : un rejet est journalise et compte ;
-* dedoublonnee par son numero de sequence : un POST confirmable dont l'ACK se
-  perd est reemis par le capteur, le routeur de bordure le recoit deux fois ;
+* dedoublonnee par son numero de sequence : aiocoap ecarte deja les
+  retransmissions d'un meme message (Message ID), mais un capteur relance ou un
+  ACK perdu juste avant une relance peut encore faire arriver deux fois la meme
+  mesure ;
 * completee par la qualite de liaison du capteur (RSSI moyen et LQ 0-3), lue
   dans la table des voisins de son parent (objet terminal) ou du routeur de
   bordure (routeur) : c'est le recepteur qui mesure la liaison ;
 * publiee sur MQTT au format commun.
 
-Le rappel de la CLI tourne dans le thread lecteur du routeur de bordure : il
-pose la ligne dans une file, un thread a part fait le reste.
+Le rappel tourne dans la boucle d'aiocoap : il pose la mesure dans une file,
+un thread a part fait le reste (lire la table des voisins prend du temps).
 """
 
 import json
@@ -32,23 +34,15 @@ from .config import (
     BR_ID,
     LINK_QUALITY_REFRESH_S,
     MEASURE_RESOURCE,
+    SENSOR_IDS,
     log,
 )
+from . import hote
+from .network import omr_of
 from .node import Node
 from .sensor import STATS, check_measure
 
 FENETRE_DOUBLONS = 64  # numeros de sequence retenus par capteur
-
-
-def parse_request(line: str) -> tuple[str, str, bytes]:
-    """'coap request from <addr> POST with payload: <hex>' -> (addr, methode, octets)."""
-    corps = line.replace("coap request from", "", 1)
-    avant, _, hexa = corps.partition("with payload:")
-    mots = avant.split()
-    addr = mots[0] if mots else ""
-    methode = mots[1] if len(mots) > 1 else ""
-    hexa = hexa.strip().split()[0] if hexa.strip() else ""
-    return addr, methode, bytes.fromhex(hexa) if hexa else b""
 
 
 def parse_neighbor_table(lines: list[str]) -> dict[int, dict]:
@@ -72,37 +66,54 @@ def parse_neighbor_table(lines: list[str]) -> dict[int, dict]:
 
 
 class Collecteur:
-    def __init__(self, nodes: dict[int, Node], ml_eids: dict[int, str], publisher):
+    def __init__(self, nodes: dict[int, Node], ml_eids: dict[int, str],
+                 omrs: dict[int, str], publisher):
         self.nodes = nodes        # meme dict que le pilote (noeuds recrees inclus)
         self.ml_eids = ml_eids    # {id capteur: ML-EID}, mis a jour par la supervision
+        self.omrs = omrs          # {id noeud: adresse OMR}, idem
         self.publisher = publisher
-        self.file: "queue.Queue[str]" = queue.Queue()
+        self.file: "queue.Queue[tuple[str, bytes]]" = queue.Queue()
         self.vus: dict[str, list[int]] = {}           # ML-EID -> sequences recentes
         self.liaisons: dict[int, tuple[float, dict | None]] = {}  # id -> (epoch, lq)
-        # appele par le thread lecteur du routeur de bordure, y compris recree
-        Node.ON_REQUEST[BR_ID] = self._recevoir
+        self.relu_le = 0.0
+        hote.HOTE.on_measure = self._recevoir
         threading.Thread(target=self._boucle, daemon=True, name="collecte").start()
 
-    def _recevoir(self, node_id: int, line: str) -> None:
-        self.file.put(line)
+    def _recevoir(self, source: str, brut: bytes) -> None:
+        self.file.put((source, brut))
 
     def _boucle(self) -> None:
         while True:
-            line = self.file.get()
+            source, brut = self.file.get()
             try:
-                self._traiter(line)
+                self._traiter(source, brut)
             except Exception as exc:
-                log(f"collecte: requete non traitee ({exc}): {line.strip()}")
+                log(f"collecte: requete de {source} non traitee ({exc})")
 
-    def _traiter(self, line: str) -> None:
-        addr, methode, brut = parse_request(line)
-        if methode != "POST":
-            return
-        capteur = next((nid for nid, eid in self.ml_eids.items() if eid == addr), None)
+    def _capteur_de(self, source: str) -> int | None:
+        capteur = next((nid for nid in SENSOR_IDS
+                        if self.omrs.get(nid) and hote.normaliser(self.omrs[nid]) == source),
+                       None)
+        if capteur is None and time.monotonic() - self.relu_le > 10:
+            # adresse OMR changee (noeud relance) : on relit celles des capteurs
+            self.relu_le = time.monotonic()
+            for nid in SENSOR_IDS:
+                n = self.nodes.get(nid)
+                if n is not None and n.is_alive():
+                    a = omr_of(n)
+                    if a:
+                        self.omrs[nid] = a
+                        if hote.normaliser(a) == source:
+                            capteur = nid
+        return capteur
+
+    def _traiter(self, source: str, brut: bytes) -> None:
+        capteur = self._capteur_de(source)
         if capteur is None:
             # pas un capteur du reseau : rien n'est publie pour une source inconnue
-            log(f"WARNING: POST /{MEASURE_RESOURCE} d'une source inconnue {addr}, ignore")
+            log(f"WARNING: POST /{MEASURE_RESOURCE} d'une source inconnue {source}, ignore")
             return
+        addr = self.ml_eids[capteur]
         try:
             mesure = json.loads(brut.decode("utf-8"))
             seq = mesure["seq"]

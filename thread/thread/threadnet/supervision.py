@@ -7,9 +7,10 @@ recree avec le meme dataset et le meme flash (dossier run/node<id>). Il
 retrouve donc le meme ML-EID, l'adresse stable utilisee par l'interrogation.
 
 Le routeur de bordure (noeud 5) est supervise de la meme facon : pendant son
-absence, plus aucune mesure n'arrive (les capteurs passent en retard puis
-perdus sur le dashboard, comme avec une vraie passerelle en panne) ; relance,
-il retrouve son ML-EID et les capteurs reprennent leurs envois.
+absence, wpan0 disparait et plus aucune mesure n'arrive a l'hote (les capteurs
+passent en retard puis perdus sur le dashboard, comme avec un vrai routeur de
+bordure en panne) ; relance, il annonce de nouveau le prefixe OMR et les
+capteurs reprennent leurs envois.
 
 La supervision ne demarre qu'apres les demos : la demo 2/2 arrete elle-meme
 le noeud 4 et ne doit pas etre concurrencee.
@@ -20,7 +21,7 @@ import time
 
 from .coap import coap_setup_node
 from .config import BR_ID, NODE_DEFS, SED_NODE_ID, SUPERVISION_PERIOD_S, log
-from .network import boot_node, parse_ipaddr
+from .network import boot_node, ml_eid_of, setup_border_router, wait_omr
 from .scenarios import configure_sed
 
 ETATS_RATTACHES = ("leader", "router", "child")
@@ -42,8 +43,10 @@ def relancer_noeud(nodes, defn, dataset_hex, models):
             time.sleep(2)
         else:
             raise RuntimeError(f"pas rattache au reseau ({etat})")
-        coap_setup_node(n)
-        if nid != BR_ID:
+        if nid == BR_ID:
+            setup_border_router(n)
+        else:
+            coap_setup_node(n)
             _, st = n.cmd(f"coap set {models[nid].next_json()}")
             if st != "Done":
                 raise RuntimeError(f"coap set -> {st}")
@@ -54,12 +57,15 @@ def relancer_noeud(nodes, defn, dataset_hex, models):
     if nid == SED_NODE_ID:
         # le pollperiod n'est pas persiste : sans lui le SED serait injoignable
         configure_sed(nodes)
-    out, _ = n.cmd("ipaddr")
-    ml_eids = parse_ipaddr(out)["ml_eid"]
-    return etat, ml_eids[0] if ml_eids else None
+    try:
+        omr = wait_omr(nodes, [nid], timeout_s=30)[nid]
+    except RuntimeError:
+        omr = None  # pas de prefixe OMR pour l'instant (routeur de bordure absent)
+    return etat, ml_eid_of(n), omr
 
 
-def start_supervision(nodes, dataset_hex, models, ml_eids, publisher) -> threading.Event:
+def start_supervision(nodes, dataset_hex, models, ml_eids, omrs,
+                      publisher) -> threading.Event:
     stopper = threading.Event()
 
     def run():
@@ -75,7 +81,9 @@ def start_supervision(nodes, dataset_hex, models, ml_eids, publisher) -> threadi
                 if capteur:
                     publisher.publish_status(eid, False)
                 try:
-                    etat, nouvel_eid = relancer_noeud(nodes, d, dataset_hex, models)
+                    etat, nouvel_eid, omr = relancer_noeud(nodes, d, dataset_hex, models)
+                    if omr:
+                        omrs[d["id"]] = omr
                 except Exception as exc:
                     # nouvel essai a la prochaine ronde
                     log(f"SUPERVISION: relance du noeud {d['id']} echouee: {exc}")
@@ -83,7 +91,7 @@ def start_supervision(nodes, dataset_hex, models, ml_eids, publisher) -> threadi
                 if not capteur:
                     # flash conserve : meme ML-EID, les capteurs le joignent a nouveau
                     log(f"SUPERVISION: routeur de bordure relance ({etat}), "
-                        f"ML-EID {nouvel_eid}")
+                        f"adresse OMR {omr}")
                     continue
                 if nouvel_eid and nouvel_eid != eid:
                     log(f"SUPERVISION: ML-EID du noeud {d['id']} change: {eid} -> {nouvel_eid}")
