@@ -3,8 +3,9 @@
 # Image du reseau Thread simule (TP IoT RT908).
 #
 # Etage 1 (build) : compile OpenThread en mode "simulation" — la radio est
-#   remplacee par des paquets UDP, ce qui permet aux processus de former un
-#   vrai maillage IPv6/6LoWPAN sans materiel ni simulateur central.
+#   remplacee par des paquets UDP multicast, envoyes sur l'interface choisie par
+#   -L : les noeuds, chacun dans son conteneur, forment un vrai maillage
+#   IPv6/6LoWPAN sur un reseau Docker, sans materiel ni simulateur central.
 #   Le routeur de bordure est compile comme sur un vrai OTBR : ot-cli POSIX
 #   (pile Thread sur Linux, interface wpan0) + ot-rcp, le firmware radio, ici
 #   en version simulee branchee sur la meme radio virtuelle.
@@ -73,15 +74,15 @@ COPY --from=build \
      /src/openthread/build/posix/src/posix/ot-cli \
      /opt/ot/bin/ot-cli
 
-# Le pilote est un paquet : le point d'entree reste /app/thread_driver.py.
-COPY thread_driver.py /app/thread_driver.py
+# Une seule image pour tous les noeuds : un conteneur par noeud. Le routeur de
+# bordure lance routeur.py (commande par defaut), un capteur lance capteur.py.
+COPY routeur.py capteur.py /app/
 COPY threadnet /app/threadnet
 
-# OT_BIN_DIR / THREAD_STATE_DIR : le pilote ne suppose plus de chemins hote.
-# L'etat (dataset, flash des noeuds, logs) va dans un volume.
+# L'etat du noeud (flash simulee, journaux de la CLI) va dans son volume.
 ENV OT_BIN_DIR=/opt/ot/bin \
     THREAD_STATE_DIR=/app/state \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-CMD ["/opt/venv/bin/python", "/app/thread_driver.py"]
+CMD ["/opt/venv/bin/python", "/app/routeur.py"]

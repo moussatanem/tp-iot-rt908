@@ -1,100 +1,86 @@
-# TP IoT RT908 — Supervision multi-réseaux
+# TP IoT RT908 — réseau Thread
 
-Supervision de capteurs IoT répartis sur trois réseaux simulés (LoRaWAN, Zigbee,
-Thread), sans matériel : tout tourne dans Docker.
+Réseau Thread simulé du TP de supervision IoT (LoRaWAN, Zigbee, Thread). Pas de
+matériel : la vraie pile OpenThread tourne en mode `simulation`, **un conteneur
+par nœud**. Ce dépôt se lance seul (avec un broker de test), ou intégré à la
+plateforme, qui le recopie avec `synchroniser.sh`.
 
-> **État actuel : tranche Thread + broker MQTT.** Les réseaux LoRaWAN et Zigbee,
-> le collecteur, l'API d'interrogation et le tableau de bord sont prévus mais pas
-> encore intégrés (voir la section [Limites](#limites)).
+## Le réseau
 
-## Ce que fait cette tranche
+| Conteneur | Nœud | Rôle Thread |
+|---|---|---|
+| `thread-routeur` | 5 | routeur de bordure, Leader du réseau, seul relié au broker |
+| `thread-capteur-1` | 1 | capteur FTD : rattaché comme enfant, puis routeur |
+| `thread-capteur-2` | 2 | capteur FTD : rattaché comme enfant, puis routeur |
+| `thread-capteur-3` | 3 | capteur MTD, objet terminal |
+| `thread-capteur-4` | 4 | capteur MTD, objet terminal **endormi** (SED, relève son parent toutes les 5 s) |
 
-- **Broker Mosquitto** central, en **TLS uniquement** (8883, CA créée au premier
-  démarrage), avec authentification obligatoire, ACL par topic, persistance,
-  messages retenus et sessions persistantes.
-- **Réseau Thread réel** : pile OpenThread compilée en mode `simulation`
-  (radio virtuelle UDP), avec **4 capteurs** (1 Leader + 1 routeur + 2 objets
-  terminaux, dont un objet terminal endormi / SED) et **1 routeur de bordure**
-  (nœud 5).
-- **Un vrai routeur de bordure** : le nœud 5 est `ot-cli` en version POSIX, qui
-  pilote un RCP simulé (`ot-rcp`), comme un OTBR. Il crée l'interface `wpan0`
-  dans le Linux du conteneur, annonce le **préfixe OMR** `fd11:22::/64` (chaque
-  nœud s'y donne une adresse par SLAAC) et **route les paquets IPv6** entre le
-  maillage et Linux. Le noyau route ensuite vers le réseau `iot-thread` (IPv6).
-- **Les mesures traversent le maillage** : toutes les 4 s, chaque capteur envoie
-  un `POST` CoAP confirmable vers `/measure`, à l'adresse OMR du routeur de
-  bordure. Le serveur CoAP est un programme Linux (aiocoap) sur l'hôte du
-  routeur de bordure : il ne publie que ce qu'il a reçu, après validation,
-  dédoublonnage par numéro de séquence et ajout de la qualité de liaison (RSSI
-  moyen, LQ 0-3, lus chez le parent ou le voisin du capteur).
-- Chaque capteur expose aussi la ressource **CoAP `/sensor` sur IPv6**, interrogée
-  à la demande par `GET` confirmable depuis l'hôte du routeur de bordure, à son
-  **adresse OMR**. Les mesures sont publiées sous l'**ML-EID**, l'identifiant stable.
-- Preuve du routage, depuis un autre conteneur du réseau `iot-thread` :
+- **Radio** : la radio simulée d'OpenThread envoie chaque trame en multicast UDP
+  (groupe 224.0.0.116) sur l'interface choisie par `-L`. Tous les nœuds sont sur
+  le réseau Docker `thread-radio` (sous-réseau fixe `10.208.90.0/24`, par lequel
+  chaque nœud trouve son interface). Les capteurs n'ont accès qu'à ce réseau.
+- **Routeur de bordure** : `ot-cli` en version POSIX pilote un RCP simulé
+  (`ot-rcp`), comme un OTBR. Il crée l'interface `wpan0` dans le Linux du
+  conteneur, annonce le **préfixe OMR** `fd11:22::/64` (chaque nœud s'y donne une
+  adresse par SLAAC) et route l'IPv6 entre le maillage et le réseau `iot-thread`.
+- **Formation** : au premier démarrage, le routeur de bordure tire un dataset au
+  hasard. Il l'écrit, avec son adresse OMR, dans le volume partagé `thread-reseau`,
+  que les capteurs montent en lecture seule (notre équivalent de la mise en
+  service). Les capteurs attendent que le routeur de bordure soit prêt pour
+  démarrer Thread.
+- **Mesures** : toutes les 4 s, chaque capteur envoie un `POST` CoAP confirmable
+  vers `/measure`, à l'adresse OMR du routeur de bordure, à travers le maillage.
+  La charge utile porte son ML-EID, son numéro de séquence (gardé dans son volume)
+  et la qualité de sa liaison (LQ vers son parent ; LQ et RSSI moyen pour un
+  routeur). Le serveur aiocoap de l'hôte du routeur de bordure valide, dédoublonne
+  et publie sur MQTT ce qu'il a reçu, sous le ML-EID.
+- **Interrogation** : chaque capteur sert sa dernière mesure sur `/sensor`. Le
+  routeur de bordure l'interroge par un `GET` CoAP confirmable vers son adresse
+  OMR (30 s au plus). Session MQTT 5 persistante, durée de vie des demandes,
+  PUBACK après enregistrement, reprise après redémarrage (`interrogations.json`).
+- **État** : un capteur sans mesure depuis 20 s est publié `offline`, puis `online`
+  à sa mesure suivante.
+- **Reprise** : chaque nœud garde sa flash simulée dans son volume, donc le même
+  ML-EID et la même adresse OMR après un redémarrage. Si le processus OpenThread
+  s'arrête, le programme sort en erreur et Docker relance le conteneur.
 
-  ```sh
-  BR=$(docker inspect tpiot-thread-1 --format '{{(index .NetworkSettings.Networks "tpiot_iot-thread").GlobalIPv6Address}}')
-  docker run --rm --network tpiot_iot-thread --cap-add NET_ADMIN tpiot-thread \
-    sh -c "ip -6 route add fd11:22::/64 via $BR && ping -6 -c3 <adresse OMR d'un capteur>"
-  ```
-- Interrogations à la demande comme une vraie passerelle : session MQTT 5
-  persistante, durée de vie des demandes, PUBACK après enregistrement, reprise
-  après un redémarrage (`interrogations.json` dans le volume).
-- **Scénarios de démonstration** exécutés au premier démarrage (`THREAD_DEMOS`) :
-  rejet d'une mesure hors plage, interrogation CoAP des capteurs, arrêt puis
-  retour du nœud 4, interrogation du nœud endormi (SED). Le redémarrage du broker et le LWT
-  sont des mécanismes en place, à démontrer manuellement.
+## Code
 
-## Prérequis
+```
+thread/
+  routeur.py          routeur de bordure (commande par défaut de l'image)
+  capteur.py          capteur (NODE_ID, OT_BINARY, SED, INJECT_INVALID_RATE)
+  threadnet/          config, nœud OpenThread, réseau, CoAP, collecte, MQTT
+  Dockerfile          build OpenThread (simulation + POSIX) et image commune
+docker-compose.yml    broker de test + réseau Thread, pour travailler seul
+docker/mosquitto/     broker de test : configuration, ACL, mot de passe
+docs/                 notes détaillées
+```
 
-- Docker Engine + Docker Compose v2 (`docker compose`).
-- Rien d'autre : Python, OpenThread et paho-mqtt sont dans l'image.
+Le clone OpenThread n'est pas versionné : l'image le récupère au build, à un
+commit épinglé. Le premier build prend environ 4 minutes.
 
-## Démarrage
+## Lancement seul
 
 ```bash
 docker compose up -d --build
+docker compose ps                         # 5 conteneurs Thread healthy en ~20 s
+docker compose logs thread-routeur        # formation, capteurs vus, interrogations
+docker compose logs thread-capteur-3      # rattachement, ML-EID, changements de rôle
 ```
 
-Le premier build compile OpenThread (environ **4 minutes**). Le maillage se forme
-seul, la démonstration CoAP s'exécute, puis `nodes.json` est écrit et le service
-`thread` passe **healthy**.
+Sans `.env`, le broker de test tire un mot de passe au hasard (volume `mqtt-secrets`).
 
-Aucun mot de passe par défaut : au premier démarrage, le broker génère un mot de
-passe **aléatoire** dans le volume `mqtt-secrets`, partagé en lecture seule avec
-le pilote Thread. Il est réutilisé aux démarrages suivants et effacé par
-`docker compose down -v`.
-
-Pour imposer son propre mot de passe (facultatif), le fichier `.env` reste
-**local** : il est ignoré par Git et n'est jamais envoyé sur le dépôt.
+## Scénarios
 
 ```bash
-cp .env.example .env
-# remplir MQTT_PASS dans .env
-docker compose up -d
+docker compose stop thread-capteur-3      # en retard à ~13 s, offline à ~20 s
+docker compose start thread-capteur-3     # de retour en ~2 s, même ML-EID
+docker compose exec thread-capteur-1 pkill ot-cli-ftd   # Docker relance le conteneur
+docker compose restart thread-routeur     # prêt en ~3 s, capteurs toujours joignables
 ```
 
-Lire le mot de passe généré :
-
-```bash
-docker compose exec mosquitto cat /secrets/mqtt_pass
-```
-
-## Vérifications
-
-```bash
-docker compose ps                 # mosquitto et thread doivent être healthy
-docker compose logs -f thread     # formation du maillage, démo CoAP, publications
-docker compose exec thread cat /app/state/nodes.json
-
-# flux MQTT en TLS (mot de passe et CA lus dans le volume du conteneur,
-# donc rien à taper ni à exposer sur l'hôte)
-docker compose exec mosquitto sh -c 'mosquitto_sub -h localhost -p 8883 --cafile /secrets/ca.crt -u "$MQTT_USER" -P "$(cat /secrets/mqtt_pass)" -t "tpiot/#" -v'
-```
-
-On doit voir 4 topics `tpiot/site/thread/up/<ML-EID>` toutes les 4 s, 4 topics
-`tpiot/site/node/<ML-EID>/status` à `online`, et `tpiot/site/thread/driver/status`
-à `online`.
+Mesures relevées le 12/12 sur la plateforme complète.
 
 ## Topics MQTT
 
@@ -102,60 +88,25 @@ On doit voir 4 topics `tpiot/site/thread/up/<ML-EID>` toutes les 4 s, 4 topics
 |---|---|---|---|
 | `tpiot/site/thread/up/<ML-EID>` | 1 | non | mesures au format commun |
 | `tpiot/site/thread/stats` | 1 | oui | compteurs received / rejected / duplicates |
-| `tpiot/site/node/<ML-EID>/status` | 1 | oui | état du nœud (`online`/`offline`, publié explicitement) |
-| `tpiot/site/thread/driver/status` | 1 | oui | état du pilote, LWT `offline` si le conteneur meurt |
-| `tpiot/site/internal/#` | 1 | non | journal interne / healthcheck |
-
-L'ACL n'autorise le compte `tpiot` qu'à **écrire** sur les topics du pilote
-Thread ; la lecture de `tpiot/#` reste ouverte pour le diagnostic local.
-
-## Structure du dépôt
-
-```
-docker-compose.yml          broker + réseau Thread
-.env.example                modèle de configuration (sans secret)
-thread/
-  thread_driver.py          point d'entrée du pilote
-  threadnet/                réseau, nœuds, CoAP, capteurs, MQTT, scénarios
-  Dockerfile                build OpenThread (simulation) + runtime minimal
-docker/mosquitto/           mosquitto.conf, ACL, entrypoint (mot de passe)
-docs/                       architecture, tutoriels, mesures
-rapport/                    rapport de TP
-```
-
-Le clone OpenThread n'est **pas** versionné : l'image le récupère depuis GitHub
-au build, à un commit épinglé.
-
-## Arrêt et remise à zéro
-
-```bash
-docker compose down        # arrêt, état conservé (mêmes ML-EID)
-docker compose down -v     # efface volumes : nouveau dataset, nouveaux ML-EID
-```
+| `tpiot/site/node/<ML-EID>/status` | 1 | oui | état du capteur (`online` / `offline`) |
+| `tpiot/site/thread/driver/status` | 1 | oui | état du routeur de bordure, LWT `offline` |
+| `tpiot/site/thread/cmd/<ML-EID>` | 1 | non | demande d'interrogation (reçue) |
+| `tpiot/site/node/<ML-EID>/query` | 1 | non | état de l'interrogation |
 
 ## Sécurité
 
-- Aucun secret dans le dépôt : `.env` est ignoré, `.env.example` sert de modèle.
-- Aucun mot de passe par défaut : aléatoire au premier démarrage, ou fixé via `.env`.
-- ACL par topic, authentification obligatoire du broker.
-- MQTT en TLS : le pilote vérifie le certificat du broker avec la CA du projet
-  avant d'envoyer son mot de passe. La clé de la CA reste dans le volume `mqtt-pki`,
-  monté par le broker seul.
+- Aucun secret dans le dépôt, aucun mot de passe par défaut.
+- MQTT en TLS : le routeur de bordure vérifie le certificat du broker avant
+  d'envoyer son mot de passe. ACL par topic.
 - Maillage chiffré par Thread (clé réseau du dataset, AES-CCM au niveau MAC).
-- Non protégé : pas de DTLS sur CoAP (la couche MAC Thread chiffre déjà chaque
-  trame), pas de certificat client MQTT, images Docker non durcies.
-
-## Limites
-
-Non intégré à ce stade : LoRaWAN (ChirpStack) et Zigbee, collecteur, stockage
-historique, dédoublonnage applicatif, API d'interrogation unifiée et tableau de
-bord. Détail de l'architecture cible et des choix : `docs/architecture.md` et
-`rapport/rapport-tp-iot.md`.
+- Non protégé : pas de DTLS sur CoAP (la couche MAC chiffre déjà chaque trame) ;
+  le dataset, avec la clé réseau, est remis aux capteurs par un volume partagé et
+  non par la mise en service Thread ; tout conteneur branché sur `thread-radio`
+  peut écouter la radio (le contenu reste chiffré).
 
 ## Documentation
 
-- `docs/architecture.md` — architecture et justifications
-- `docs/thread-reseau.md` — maillage, Docker, MQTT, mesures
-- `docs/thread-coap.md` — ressource CoAP, interrogation, expiration
-- `docs/tutoriel-thread.md` — tutoriel pas à pas
-- `docs/environnement-wsl.md` — environnement de développement
+- `docs/architecture.md`, `docs/thread-reseau.md`, `docs/thread-coap.md`,
+  `docs/tutoriel-thread.md` : notes de conception et tutoriel. Écrites quand les
+  cinq nœuds tournaient dans un seul conteneur : ce README fait foi pour
+  l'architecture actuelle.

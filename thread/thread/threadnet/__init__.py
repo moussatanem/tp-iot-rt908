@@ -1,14 +1,14 @@
-"""Pilote du reseau Thread simule (TP IoT RT908) — v2 CoAP.
+"""Reseau Thread simule (TP IoT RT908) : un conteneur par noeud.
 
-Decoupage :
+Points d'entree : ../routeur.py (routeur de bordure) et ../capteur.py (capteur).
 
-    config.py          chemins, topologie, delais, log()
-    sensor.py          SensorModel + validation des mesures
-    mqtt_publisher.py  publication MQTT (mesures + etat des noeuds)
+    config.py          environnement, chemins, delais, adresse radio, log()
     node.py            processus CLI OpenThread + thread lecteur
-    coap.py            serveur /sensor, rafraichissement, GET client
-    network.py         dataset, demarrage, attente des etats
-    scenarios.py       demo CoAP et scenario du noeud endormi
-
-Le point d'entree reste ../thread_driver.py.
+    network.py         dataset, rattachement, adresses ML-EID et OMR, prefixe OMR
+    sensor.py          modele de capteur + validation des mesures
+    hote.py            CoAP de l'hote du routeur de bordure (aiocoap)
+    collecte.py        reception des mesures, liste et etat des capteurs
+    coap.py            lecture d'une reponse GET /sensor
+    interrogation.py   interrogation a la demande (GET CoAP)
+    mqtt_publisher.py  publication MQTT au format commun
 """

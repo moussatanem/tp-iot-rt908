@@ -1,91 +1,47 @@
-"""Montage du reseau : dataset, demarrage des noeuds, attente des etats."""
+"""Demarrage d'un noeud dans le reseau Thread : dataset, rattachement, adresses."""
 
 import ipaddress
-import os
 import time
 
-from .config import (
-    DATASET_FILE,
-    NODE_DEFS,
-    OMR_PREFIX,
-    POLL_INTERVAL_S,
-    SED_NODE_ID,
-    SED_POLLPERIOD_MS,
-    STATE_TIMEOUT_S,
-    log,
-)
+from .config import OMR_PREFIX, STATE_TIMEOUT_S, log
 from .node import Node
 
-
-def dataset_from_file() -> str | None:
-    if os.path.exists(DATASET_FILE):
-        with open(DATASET_FILE) as f:
-            hexval = f.read().strip()
-        return hexval or None
-    return None
+ETATS_RATTACHES = ("leader", "router", "child")
 
 
-def boot_node(defn: dict, dataset_hex: str) -> Node:
-    n = Node(defn["id"], defn["bin"], defn.get("rcp"))
-    _, st = n.cmd(f"dataset set active {dataset_hex}")
+def commande(n: Node, texte: str) -> list[str]:
+    """Commande CLI qui doit reussir ; rend ses lignes de sortie."""
+    out, st = n.cmd(texte)
     if st != "Done":
-        raise RuntimeError(f"noeud {defn['id']}: dataset set active -> {st}")
-    out, st = n.cmd("dataset active -x")
-    if st != "Done" or not out or out[0].strip() != dataset_hex:
-        raise RuntimeError(f"noeud {defn['id']}: dataset relu != injecte")
-    _, st = n.cmd("ifconfig up")
-    if st != "Done":
-        raise RuntimeError(f"noeud {defn['id']}: ifconfig up -> {st}")
-    _, st = n.cmd("thread start")
-    if st != "Done":
-        raise RuntimeError(f"noeud {defn['id']}: thread start -> {st}")
-    if defn["id"] == SED_NODE_ID:
-        # Le mode SED est garde dans le flash, pas la periode de poll : sans
-        # cette ligne, le noeud relance releverait son parent toutes les 236 s
-        # (defaut) et ne recevrait ni requete ni donnees reseau (prefixe OMR).
-        _, st = n.cmd(f"pollperiod {SED_POLLPERIOD_MS}")
-        if st != "Done":
-            raise RuntimeError(f"noeud {defn['id']}: pollperiod -> {st}")
-    return n
+        raise RuntimeError(f"noeud {n.id}: {texte} -> {st}")
+    return out
 
 
-def wait_states(nodes: dict[int, Node]) -> dict[int, str]:
-    deadline = time.monotonic() + STATE_TIMEOUT_S
-    states: dict[int, str] = {}
-    while time.monotonic() < deadline:
-        states = {}
-        for d in NODE_DEFS:
-            n = nodes[d["id"]]
-            if not n.is_alive():
-                raise RuntimeError(f"noeud {d['id']}: processus mort")
-            states[d["id"]] = n.query("state")
-        ok = topology_ok(states)
-        log("etats: " + ", ".join(f"n{d['id']}={states[d['id']]}" for d in NODE_DEFS))
-        if ok:
-            return states
-        time.sleep(POLL_INTERVAL_S)
-    raise RuntimeError(f"etats non atteints: {states}")
+def demarrer_thread(n: Node, dataset_hex: str, mode: str | None = None) -> None:
+    """Pose le dataset du reseau et demarre la pile Thread du noeud.
 
-
-def topology_ok(states: dict[int, str]) -> bool:
-    """Maillage pret : tous les noeuds rattaches a une seule partition.
-
-    Un seul Leader ; les FTD sont Leader, routeurs ou encore enfants ; les MTD
-    sont enfants. Deux choix de Thread ne sont pas imposes, car ce sont des
-    comportements normaux du protocole :
-
-    * le Leader est elu : apres une fusion de partitions, le routeur de la
-      partition gagnante le devient (le noeud 2 au lieu du 1, par exemple) ;
-    * un FTD se rattache d'abord comme enfant (REED) et ne devient routeur
-      qu'apres un delai aleatoire (jusqu'a 120 s). Il recoit et emet deja du
-      CoAP : le service n'a pas a l'attendre.
+    mode : mode MLE a poser avant le rattachement (« - » pour l'objet endormi).
+    Le changer une fois rattache detacherait le noeud.
     """
-    for d in NODE_DEFS:
-        ftd = d["expected_state"] in ("leader", "router")
-        attendu = ("leader", "router", "child") if ftd else (d["expected_state"],)
-        if states[d["id"]] not in attendu:
-            return False
-    return sum(1 for e in states.values() if e == "leader") == 1
+    commande(n, f"dataset set active {dataset_hex}")
+    commande(n, "ifconfig up")
+    if mode is not None and n.query("mode") != mode:
+        commande(n, f"mode {mode}")
+    commande(n, "thread start")
+
+
+def attendre_rattachement(n: Node, timeout_s: float = STATE_TIMEOUT_S) -> str:
+    """Attend que le noeud soit rattache au maillage ; rend son role."""
+    fin = time.monotonic() + timeout_s
+    etat = ""
+    while time.monotonic() < fin:
+        if not n.is_alive():
+            raise RuntimeError(f"noeud {n.id}: processus mort")
+        etat = n.query("state")
+        if etat in ETATS_RATTACHES:
+            return etat
+        time.sleep(2)
+    raise RuntimeError(f"noeud {n.id}: pas rattache au reseau ({etat})")
 
 
 def ml_eid_of(n: Node) -> str:
@@ -93,7 +49,7 @@ def ml_eid_of(n: Node) -> str:
     eid = n.query("ipaddr mleid").strip()
     if not eid:
         raise RuntimeError(f"noeud {n.id}: ML-EID introuvable")
-    return eid
+    return str(ipaddress.ip_address(eid))
 
 
 def omr_of(n: Node) -> str | None:
@@ -104,11 +60,23 @@ def omr_of(n: Node) -> str | None:
         return None
     for ligne in out:
         try:
-            if ipaddress.ip_address(ligne.strip()) in reseau:
-                return str(ipaddress.ip_address(ligne.strip()))
+            adresse = ipaddress.ip_address(ligne.strip())
         except ValueError:
             continue
+        if adresse in reseau:
+            return str(adresse)
     return None
+
+
+def attendre_omr(n: Node, timeout_s: float = 120) -> str:
+    """Attend l'adresse OMR du noeud (donnees reseau recues, SLAAC)."""
+    fin = time.monotonic() + timeout_s
+    while time.monotonic() < fin:
+        adresse = omr_of(n)
+        if adresse:
+            return adresse
+        time.sleep(2)
+    raise RuntimeError(f"noeud {n.id}: pas d'adresse OMR")
 
 
 def setup_border_router(br: Node) -> None:
@@ -121,27 +89,6 @@ def setup_border_router(br: Node) -> None:
     """
     out, _ = br.cmd("prefix")
     if not any(l.startswith(OMR_PREFIX.split("/")[0].rstrip(":")) for l in out):
-        _, st = br.cmd(f"prefix add {OMR_PREFIX} paros")
-        if st != "Done":
-            raise RuntimeError(f"routeur de bordure: prefix add -> {st}")
-    _, st = br.cmd("netdata register")
-    if st != "Done":
-        raise RuntimeError(f"routeur de bordure: netdata register -> {st}")
+        commande(br, f"prefix add {OMR_PREFIX} paros")
+    commande(br, "netdata register")
     log(f"routeur de bordure: prefixe OMR {OMR_PREFIX} annonce dans les donnees reseau")
-
-
-def wait_omr(nodes: dict[int, Node], ids, timeout_s: float = 90) -> dict[int, str]:
-    """Attend que chaque noeud ait son adresse OMR (donnees reseau recues, SLAAC)."""
-    fin = time.monotonic() + timeout_s
-    adresses: dict[int, str] = {}
-    while time.monotonic() < fin:
-        for nid in ids:
-            if nid not in adresses:
-                a = omr_of(nodes[nid])
-                if a:
-                    adresses[nid] = a
-        if len(adresses) == len(ids):
-            return adresses
-        time.sleep(2)
-    manquants = [nid for nid in ids if nid not in adresses]
-    raise RuntimeError(f"pas d'adresse OMR pour les noeuds {manquants}")

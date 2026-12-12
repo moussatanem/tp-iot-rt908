@@ -31,6 +31,25 @@ x-noeud-zigbee: &noeud-zigbee
   depends_on:
     - coordinateur
 
+# paramètres communs aux capteurs Thread : seulement sur la « radio », ils ne voient
+# que les autres nœuds Thread (même image que le routeur de bordure)
+x-capteur-thread: &capteur-thread
+  image: tpiot-thread
+  pull_policy: never
+  command: ["/opt/venv/bin/python", "/app/capteur.py"]
+  restart: unless-stopped
+  init: true
+  depends_on:
+    - thread-routeur
+  networks:
+    - thread-radio
+  healthcheck:
+    # /tmp/pret est écrit une fois le capteur rattaché, avec son adresse OMR
+    test: ["CMD-SHELL", "test -f /tmp/pret || exit 1"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+
 services:
   # --- broker central : seul point de passage entre les réseaux et la plateforme
   mosquitto:
@@ -64,13 +83,15 @@ services:
       retries: 6
       start_period: 5s
 
-  # --- réseau Thread : 4 capteurs (1 Leader + 1 routeur + 2 objets terminaux)
-  #     et 1 routeur de bordure, passerelle vers la plateforme (OpenThread simulation)
-  thread:
+  # --- réseau Thread : un conteneur par nœud (OpenThread en simulation).
+  #     Routeur de bordure (nœud 5, seul relié au broker) et 4 capteurs : 2 FTD
+  #     (Leader / routeurs) et 2 objets terminaux, dont un endormi.
+  thread-routeur:
+    image: tpiot-thread
     build: ./thread/thread
     restart: unless-stopped
     init: true
-    # routeur de bordure : ot-cli POSIX crée l'interface wpan0 (TUN) et ses routes,
+    # ot-cli POSIX crée l'interface wpan0 (TUN) et ses routes,
     # le noyau route l'IPv6 entre le maillage (wpan0) et le réseau iot-thread
     cap_add:
       - NET_ADMIN
@@ -83,6 +104,7 @@ services:
       mosquitto:
         condition: service_healthy
     environment:
+      NODE_ID: "5"
       MQTT_HOST: mosquitto
       MQTT_PORT: "8883"
       MQTT_CA_FILE: /secrets/ca.crt
@@ -90,8 +112,10 @@ services:
       MQTT_PASS_FILE: /secrets/mot_de_passe
       MQTT_PREFIX: tpiot/site
     volumes:
-      # dataset et flash des nœuds : les ML-EID restent stables d'un démarrage à l'autre
-      - thread-state:/app/state
+      # flash du nœud, liste des capteurs, interrogations en cours
+      - thread-routeur:/app/state
+      # dataset du réseau et adresse du routeur de bordure, lus par les capteurs
+      - thread-reseau:/reseau
       - type: volume
         source: mqtt-secrets
         target: /secrets
@@ -99,15 +123,55 @@ services:
         volume:
           subpath: thread
     networks:
+      - thread-radio
       - iot-thread
       - iot-backbone
     healthcheck:
-      # nodes.json n'est écrit qu'une fois le maillage formé et les démos passées
-      test: ["CMD-SHELL", "test -s /app/state/nodes.json || exit 1"]
-      interval: 15s
+      # routeur.txt n'est écrit qu'une fois le routeur de bordure dans le maillage
+      test: ["CMD-SHELL", "test -s /reseau/routeur.txt || exit 1"]
+      interval: 5s
       timeout: 5s
-      retries: 20
-      start_period: 90s
+      retries: 30
+
+  thread-capteur-1:
+    <<: *capteur-thread
+    environment:
+      NODE_ID: "1"
+      OT_BINARY: ot-cli-ftd
+    volumes:
+      - thread-capteur-1:/app/state
+      - thread-reseau:/reseau:ro
+
+  thread-capteur-2:
+    <<: *capteur-thread
+    environment:
+      NODE_ID: "2"
+      OT_BINARY: ot-cli-ftd
+      # démonstration du rejet : environ une mesure sur 20 hors plage
+      INJECT_INVALID_RATE: "0.05"
+    volumes:
+      - thread-capteur-2:/app/state
+      - thread-reseau:/reseau:ro
+
+  thread-capteur-3:
+    <<: *capteur-thread
+    environment:
+      NODE_ID: "3"
+      OT_BINARY: ot-cli-mtd
+    volumes:
+      - thread-capteur-3:/app/state
+      - thread-reseau:/reseau:ro
+
+  thread-capteur-4:
+    <<: *capteur-thread
+    environment:
+      NODE_ID: "4"
+      OT_BINARY: ot-cli-mtd
+      # objet terminal endormi (SED) : radio coupée, relève son parent toutes les 5 s
+      SED: "1"
+    volumes:
+      - thread-capteur-4:/app/state
+      - thread-reseau:/reseau:ro
 
   # --- réseau Zigbee : coordinateur + 3 nœuds (dont un endormi par moments)
   coordinateur:
@@ -266,20 +330,31 @@ services:
 volumes:
   mosquitto-data:
   mqtt-secrets:
-  thread-state:
+  thread-routeur:
+  thread-reseau:
+  thread-capteur-1:
+  thread-capteur-2:
+  thread-capteur-3:
+  thread-capteur-4:
   coordinateur-data:
   pont-lorawan-data:
   plateforme-data:
 
 networks:
-  # maillage Thread (interne au conteneur thread)
+  # « radio » Thread : capteurs et routeur de bordure, sans accès au broker.
+  # La radio simulée d'OpenThread y passe en multicast UDP (224.0.0.116) ;
+  # chaque nœud trouve son interface grâce à ce sous-réseau fixe.
+  thread-radio:
+    ipam:
+      config:
+        - subnet: 10.208.90.0/24
+  # IPv6 routé par le routeur de bordure (préfixe OMR du maillage)
   iot-thread:
-    # IPv6 : le routeur de bordure Thread route le préfixe OMR du maillage vers ce réseau
     enable_ipv6: true
     ipam:
       config:
         - subnet: fd00:908:7::/64
   # « radio » Zigbee : nœuds et coordinateur, sans accès au broker
   iot-zigbee:
-  # plateforme : broker, pilote Thread, coordinateur Zigbee, pont LoRaWAN, plateforme
+  # plateforme : broker, routeur de bordure Thread, coordinateur Zigbee, pont LoRaWAN, plateforme
   iot-backbone:

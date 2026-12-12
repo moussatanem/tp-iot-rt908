@@ -32,12 +32,7 @@ import time
 
 from . import hote
 from .coap import lire_reponse
-from .config import (
-    BR_ID,
-    QUERIES_JSON,
-    QUERY_TIMEOUT_S,
-    log,
-)
+from .config import QUERIES_JSON, QUERY_TIMEOUT_S, log
 
 METRIQUES = ("temperature", "humidity", "pressure", "battery")
 # sans reponse apres ce delai (premier ACK_TIMEOUT CoAP, au plus 3 s), etat "pending"
@@ -47,12 +42,12 @@ GARDE_TERMINEES_S = 2 * 3600
 
 
 class Interrogateur:
-    def __init__(self, nodes, ml_eids, omrs, publisher):
-        self.nodes = nodes          # meme dict que le pilote (noeuds recrees inclus)
-        self.ml_eids = ml_eids      # {id du capteur: ML-EID}
-        self.omrs = omrs            # {id du noeud: adresse OMR}
+    def __init__(self, capteurs, publisher):
+        self.capteurs = capteurs    # capteurs connus : ML-EID -> adresse OMR
         self.publisher = publisher
-        # leve quand le maillage est forme et les demos terminees
+        # processus OpenThread du routeur de bordure, pose une fois demarre
+        self.routeur = None
+        # leve quand le routeur de bordure a rejoint le maillage
         self.pret = threading.Event()
         self.verrou = threading.Lock()
         # request_id -> {"ml_eid", "echeance"} (en cours) ou {"fin"} (terminee)
@@ -149,25 +144,18 @@ class Interrogateur:
         if time.time() >= echeance:
             pub.publish_query(ml_eid, request_id, "timeout")
             return
-        cible = next((nid for nid, eid in self.ml_eids.items() if eid == ml_eid), None)
-        if cible is None:
-            pub.publish_query(ml_eid, request_id, "error", reason="noeud inconnu")
-            return
-
         # le client CoAP est sur l'hote du routeur de bordure : sans lui, aucune
         # route vers le maillage
-        br = self.nodes.get(BR_ID)
-        if br is None or not br.is_alive():
+        if self.routeur is None or not self.routeur.is_alive():
             pub.publish_query(ml_eid, request_id, "error",
                               reason="routeur de bordure indisponible")
             return
-        adresse = self.omrs.get(cible)
+        adresse = self.capteurs.omr(ml_eid)
         if not adresse:
-            pub.publish_query(ml_eid, request_id, "error",
-                              reason="adresse OMR du noeud inconnue")
+            pub.publish_query(ml_eid, request_id, "error", reason="noeud inconnu")
             return
         log(f"interrogation {request_id}: GET CoAP hote du routeur de bordure -> "
-            f"noeud {cible} ({adresse})")
+            f"{ml_eid} ({adresse})")
         pub.publish_query(ml_eid, request_id, "sent")
 
         # Un seul GET a la fois : aiocoap le retransmet lui-meme (RFC 7252).
@@ -177,7 +165,7 @@ class Interrogateur:
         debut = time.time()
         en_attente = False
         while time.time() < echeance:
-            futur = hote.HOTE.get_futur(self.omrs.get(cible, adresse))
+            futur = hote.HOTE.get_futur(self.capteurs.omr(ml_eid) or adresse)
             while not futur.done() and time.time() < echeance:
                 if not en_attente and time.time() - debut > ATTENTE_PENDING_S:
                     en_attente = True

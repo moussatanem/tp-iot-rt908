@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from .config import BIN_DIR, LOG_DIR, RUN_DIR, log
+from .config import BIN_DIR, LOG_DIR, STATE_DIR, log
 
 
 class Node:
@@ -21,7 +21,14 @@ class Node:
     # evenements CoAP gardes en memoire par noeud (les plus recents)
     MAX_EVENTS = 2000
 
-    def __init__(self, node_id: int, binary: str, rcp: str | None = None):
+    def __init__(self, node_id: int, binary: str, radio: str, rcp: str | None = None):
+        """Lance le processus OpenThread du noeud.
+
+        radio : adresse IPv4 du conteneur sur le reseau « radio Thread » ; la
+        radio simulee y emet et y ecoute (option -L, multicast 224.0.0.116).
+        Le dossier de travail est l'etat du noeud (volume) : la flash simulee y
+        est gardee, donc le noeud retrouve son ML-EID apres un redemarrage.
+        """
         self.id = node_id
         self.binary = binary
         self.running = False
@@ -30,22 +37,22 @@ class Node:
         self.events_lock = threading.Lock()
         self.cmd_lock = threading.Lock()
         self.stop_flag = threading.Event()
-        cwd = os.path.join(RUN_DIR, f"node{node_id}")
-        os.makedirs(cwd, exist_ok=True)
+        cwd = STATE_DIR
+        os.makedirs(LOG_DIR, exist_ok=True)
         self.log_path = os.path.join(LOG_DIR, f"node{node_id}.log")
         self.log_file = open(self.log_path, "a")
         if rcp is None:
-            # noeud simule complet : le numero du noeud fixe sa place sur la radio virtuelle
-            argv = [os.path.join(BIN_DIR, binary), str(node_id)]
+            # noeud simule complet : le numero du noeud fixe sa place sur la radio
+            argv = [os.path.join(BIN_DIR, binary), "-L", radio, str(node_id)]
         else:
             # routeur de bordure : ot-cli POSIX (pile Thread sur Linux, interface
             # wpan0) qui pilote par Spinel un RCP simule, branche sur la meme radio
-            # virtuelle que les autres noeuds sous le numero node_id
+            # que les capteurs ; chaque forkpty-arg est un argument du RCP
             from .config import BR_INTERFACE
             argv = [os.path.join(BIN_DIR, binary), "-I", BR_INTERFACE,
                     "--data-path", cwd,
                     f"spinel+hdlc+forkpty://{os.path.join(BIN_DIR, rcp)}"
-                    f"?forkpty-arg={node_id}"]
+                    f"?forkpty-arg=-L&forkpty-arg={radio}&forkpty-arg={node_id}"]
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
